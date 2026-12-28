@@ -21,6 +21,7 @@ export function Composer(props: {
   notice?: string | null;
   allowance: Allowance | null;
   rows: number;
+  home?: boolean;
   inputRef?: Ref<HTMLTextAreaElement>;
 }) {
   const { value, mode, busy, notice, allowance } = props;
@@ -33,7 +34,8 @@ export function Composer(props: {
 
   return (
     <form
-      className="composer"
+      className={props.home ? 'composer hero-form slab' : 'composer'}
+      data-lit={props.home || undefined}
       onSubmit={(e) => {
         e.preventDefault();
         if (ready) props.onSubmit();
@@ -41,6 +43,7 @@ export function Composer(props: {
     >
       <textarea
         ref={props.inputRef}
+        readOnly={props.home && busy}
         aria-label={props.label}
         value={value}
         rows={props.rows}
@@ -61,14 +64,14 @@ export function Composer(props: {
           {MODES.map((m) => {
             const closed = m.id === 'fast' && fastClosed;
             return (
-              <label key={m.id} title={closed ? '今天的次数用完了' : `${MODEL_LABEL[m.model]}，做一个${m.time}`}>
-                <input type="radio" name={group} checked={m.id === mode} disabled={closed} onChange={() => props.onMode(m.id)} />
+              <label key={m.id} data-time={props.home ? m.time : undefined} title={closed ? '今天的次数用完了' : `${MODEL_LABEL[m.model]}，做一个${m.time}`}>
+                <input type="radio" name={group} aria-label={props.home ? `${m.label}，${m.time}` : undefined} checked={m.id === mode} disabled={closed || (props.home && busy)} onChange={() => props.onMode(m.id)} />
                 <span>{m.label}</span>
               </label>
             );
           })}
         </fieldset>
-        <button className="button" type="submit" disabled={!ready}>
+        <button className={props.home ? 'go' : 'button'} type="submit" disabled={!ready}>
           {busy ? props.busyAction
             : silent ? '今天的消息次数用完了'
               : chatOnly ? '今天的制作次数用完了，还能聊天' : props.action}
