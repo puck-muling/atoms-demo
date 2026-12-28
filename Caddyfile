@@ -1,0 +1,19 @@
+# 填了域名，Caddy 会自动申请和续期 HTTPS 证书。
+{$SITE_ADDRESS} {
+	header Strict-Transport-Security "max-age=31536000"
+
+	# 接口是边生成边返回的，不压缩，免得被攒着不发。
+	@pages not path /api/*
+	encode @pages zstd gzip
+
+	reverse_proxy app:3000 {
+		# 每 0.1 秒把收到的内容发出去。不能写 -1：那样用户关掉页面后，后台还会继续生成、继续花钱。
+		flush_interval 100ms
+		# 用真实连接的地址覆盖，用户自己带的同名请求头不算数。
+		header_up X-Real-IP {remote_host}
+	}
+
+	log {
+		output stdout
+	}
+}
