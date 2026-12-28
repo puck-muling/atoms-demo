@@ -3,10 +3,10 @@
 import { useEffect, useState } from 'react';
 import { MODEL_LABEL, modeOf } from '@/lib/modes';
 import type { ModelUse, RunView, StepId } from '@/lib/types';
-import { Tape } from './Tape';
+import { Signature } from './Logo';
 
 /** 正在进行的这一步的实时情况。began 是整个任务开始的时间。 */
-export type Live = { step: StepId; startedAt: number; began: number; thinking: boolean; note: string; lines: number };
+export type Live = { step: StepId; startedAt: number; began: number; thinking: boolean; note: string };
 
 type StepState = 'waiting' | 'active' | 'done' | 'failed';
 
@@ -87,6 +87,7 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: 
     return (
       <article className="run" data-kind={run.kind}>
         <p className="ask">{run.prompt}</p>
+        <div className="signature"><Signature /></div>
         <p className="reply">{run.reply}</p>
         {latest && run.suggestions.length > 0 && (
           <ul className="picks" aria-label={run.kind === 'ask' ? '选一个，或者自己写' : '接下来可以'}>
@@ -104,60 +105,73 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: 
   const hasRepair = run.stage === 'repairing' || !!run.repaired || !!run.models.repair || run.timings.repair !== undefined || run.failedStep === 'repair';
   const fullSteps = hasRepair ? REPAIR_STEPS : BASE_STEPS;
   const steps = run.kind === 'build' ? fullSteps : fullSteps.slice(0, 1);
+  const activeStep = steps.find(({ id }) => stateOf(run, id, steps) === 'active');
+  const done = run.stage === 'done';
+  const current = run.kind !== 'build' ? '正在整理需求'
+    : activeStep?.id === 'repair' ? activeStep.name
+    : activeStep ? '正在' + activeStep.name : '';
   return (
     <article className="run" data-kind={run.kind}>
       <p className="ask">{run.prompt}</p>
+      <div className="signature"><Signature /></div>
       {run.reply && <p className="reply">{run.reply}</p>}
-
-      <ol className="steps">
-        {steps.map(({ id, name }) => {
-          const state = stateOf(run, id, steps);
-          const use = run.models[id];
-          const time = run.timings[id];
-          const active = state === 'active';
-          const swapped = fallbackText(use);
-          const label = id === 'repair' && !active ? '自动修复' : name;
-          return (
-            <li key={id} data-step={id} data-state={state}>
-              <span className="step-name">{run.kind === 'build' ? label : '看看你要什么'}</span>
-              <span className="step-model">{use && MODEL_LABEL[use.model]}</span>
-              <span className="step-time">
-                {active && live
-                  ? <>{live.thinking && '正在思考 '}<Elapsed since={live.startedAt} /></>
-                  : time !== undefined && state !== 'waiting' ? seconds(time) : ''}
-              </span>
-              {swapped && <p className="swapped">{swapped}</p>}
-              {(id === 'code' || id === 'repair') && active && live && live.lines > 0 && (
-                <Tape value={live.lines} major={100} pxPerUnit={0.45} label={`已写 ${live.lines} 行`} />
-              )}
-            </li>
-          );
-        })}
-      </ol>
-      {live && run.kind === 'build' && (
-        <p className="spent">已用 <Elapsed since={live.began} />，{modeOf(run.mode).label}模式做一个{modeOf(run.mode).time}</p>
+      {steps.map(({ id }) => {
+        const swapped = fallbackText(run.models[id]);
+        return swapped && <p key={id} className="swapped">{swapped}</p>;
+      })}
+      {done && (
+        <div role="status">
+          <p className="result">{note || '做好了。'}</p>
+          <p className="by">版本 {run.resultVersion} · 用时 {seconds(total(run))}</p>
+          {latest && <p className="by">可以直接用，记的数据会自动保存。</p>}
+        </div>
       )}
-
-      {run.plan && (
-        <details className="plan" open={latest}>
-          <summary>功能清单，{run.plan.features.length} 条</summary>
-          <ul>
-            {run.plan.features.map((f) => (
-              <li key={f}>{f}{previous && !previous.includes(f) && <mark>有改动</mark>}</li>
-            ))}
-          </ul>
-          {run.plan.dropped.length > 0 && (
-            <>
-              <h3>这次没做</h3>
-              <ul className="dropped">{run.plan.dropped.map((d) => <li key={d}>{d}</li>)}</ul>
-            </>
-          )}
-        </details>
-      )}
-
-      {note && !ended && <p className="note">{note}</p>}
-
-      {run.stage === 'done' && <p className="result">做好了，版本 {run.resultVersion}，用了 {seconds(total(run))}</p>}
+      <div className="progress" data-active={!!activeStep}>
+        {activeStep && (
+          <>
+            <div className="steps">
+              <strong role="status">{current}</strong>
+              {live && (live.thinking || !run.kind) && <span>{live.thinking && '正在思考 '}<Elapsed since={live.startedAt} /></span>}
+            </div>
+            {live && run.kind === 'build' && (
+              <p className="spent">已用 <Elapsed since={live.began} />，{modeOf(run.mode).label}模式做一个{modeOf(run.mode).time}</p>
+            )}
+          </>
+        )}
+        {(run.kind === 'build' || ended) && (
+          <details className="process">
+            <summary>制作步骤</summary>
+            <ol>
+              {steps.map(({ id, name }) => {
+                const state = stateOf(run, id, steps);
+                const use = run.models[id];
+                const time = run.timings[id];
+                return (
+                  <li key={id} data-state={state}>
+                    <span>{id === 'repair' ? '自动修复' : name}</span>
+                    <span>{use && MODEL_LABEL[use.model]}</span>
+                    <span>{state === 'active' ? '进行中' : state === 'failed' ? '失败'
+                      : state === 'waiting' ? '等待' : time !== undefined ? seconds(time) : '完成'}</span>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        )}
+        {run.plan && (
+          <details className="plan">
+            <summary>功能清单 · {run.plan.features.length} 项</summary>
+            <ul>
+              {run.plan.features.map((f) => (
+                <li key={f}>{f}{previous && !previous.includes(f) && <mark>有改动</mark>}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+        {run.plan && run.plan.dropped.length > 0 && (
+          <p className="dropped">这次没做　{run.plan.dropped.join('、')}</p>
+        )}
+      </div>
       {ended && (
         <div className="failure" role="alert">
           <p>{run.error}</p>

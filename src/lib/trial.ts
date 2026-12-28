@@ -1,6 +1,25 @@
 import { TRIAL_MS, TRIAL_TIMEOUT_MS } from './limits.ts';
 import type { FrameMessage } from './sandbox.ts';
-import type { TrialResult } from './types.ts';
+import { TRIAL_FAILURES, type TrialFailure, type TrialResult } from './types.ts';
+
+/** 校验并收窄试运行上报的失败类型。 */
+export function isTrialFailure(value: unknown): value is TrialFailure {
+  return typeof value === 'string' && (TRIAL_FAILURES as readonly string[]).includes(value);
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** 在接口边界解析并校验试运行上报载荷。 */
+export function parseTrialInput(raw: unknown): { runId: string; result: TrialResult } | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.runId !== 'string' || !raw.runId.trim()) return null;
+  const runId = raw.runId.trim();
+  if (raw.ok === true) return { runId, result: { ok: true } };
+  if (raw.ok !== false || !isTrialFailure(raw.kind)) return null;
+  const error = typeof raw.error === 'string' && raw.error ? raw.error : '试运行没有通过。';
+  return { runId, result: { ok: false, kind: raw.kind, error } };
+}
 
 /** 隔离框里的检查也等 TRIAL_MS 才回报，这里多等一会儿，免得它的坏消息晚到一步。 */
 const GRACE_MS = 300;

@@ -108,6 +108,7 @@ export function usePreview(dataUrl: string) {
   return {
     live, trial, runtimeError, dataState,
     clearError: () => setRuntimeError(null), clearDataState: () => setDataState('saved'),
+    readData: () => keeper.current?.current() ?? {},
     register, loaded, show, reload, test, settleTrial,
   };
 }

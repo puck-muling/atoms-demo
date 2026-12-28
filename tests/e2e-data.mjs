@@ -19,6 +19,34 @@ const KB = 1024;
 
 const a = new Visitor();
 let id;
+await check('第三版：分享重启后固定版本、无私有字段，异访客拒绝，撤销后失效', async () => {
+  const owner = new Visitor('10.0.8.1');
+  const guest = new Visitor('10.0.8.2');
+  const tool = (await owner.make()).id;
+  const path = `/api/projects/${tool}/versions`;
+  const saved = await owner.project(tool);
+  await owner.save(tool, { private: '只有作者可以读' }, 0);
+  const create = { action: 'share', base: 1 };
+  const before = await owner.me();
+  assert.equal((await owner.call(path, create, { origin: 'null' })).status, 403);
+  assert.equal((await guest.call(path)).status, 404);
+  assert.equal((await guest.call(path + '?number=1')).status, 404);
+  assert.equal((await guest.call(path, create)).status, 404);
+  const { token } = (await owner.call(path, create)).body;
+  assert.ok(token);
+  await restart();
+  const shared = await guest.call('/api/share', { token });
+  assert.equal(shared.status, 200);
+  assert.deepEqual(shared.body, { number: 1, html: saved.html });
+  const revoke = { action: 'revoke', token };
+  assert.equal((await guest.call(path, revoke)).status, 404);
+  assert.equal((await owner.call(path, revoke)).status, 200);
+  assert.equal((await guest.call('/api/share', { token })).status, 404);
+  assert.equal((await guest.call('/api/share', { token: tool })).status, 404);
+  assert.deepEqual(await owner.me(), before);
+  assert.deepEqual((await owner.project(tool)).saved.data, { private: '只有作者可以读' });
+});
+
 await check('数据：记一笔，正常重启和突然断电后都还在，别人读不到', async () => {
   id = (await a.make()).id;
   assert.deepEqual((await a.project(id)).saved, { data: {}, revision: 0 });

@@ -1,4 +1,5 @@
 import 'server-only';
+import { isEntry, isShare, isSnapshot, type Source } from '../lib/versions.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppData, Plan, ProjectSummary, RunView, SavedData, TrialFailure } from '../lib/types.ts';
@@ -20,7 +21,7 @@ export type Version = {
   number: number;
   html: string;
   plan: Plan;
-  source: 'create' | 'edit' | 'repair' | 'restore';
+  source: Source;
   at: number;
 };
 export type Run = RunView & {
@@ -82,6 +83,16 @@ const MIGRATIONS: Migration[] = [
     CREATE TABLE app_data (
       project_id TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE, revision INTEGER NOT NULL,
       writer TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+  `),
+  (db) => db.exec(`
+    CREATE TABLE shares (
+      project_id TEXT PRIMARY KEY, number INTEGER NOT NULL, token TEXT UNIQUE NOT NULL,
+      FOREIGN KEY(project_id, number) REFERENCES versions(project_id, number) ON DELETE CASCADE
+    ) STRICT;
+    CREATE TABLE version_trials (
+      project_id TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE,
+      ticket TEXT NOT NULL, fingerprint TEXT NOT NULL, started INTEGER NOT NULL
     ) STRICT;
   `),
 ];
@@ -183,6 +194,40 @@ export class Store {
     if (!moved.changes) return null;
     this.run('INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)', v.projectId, base + 1, v.html, JSON.stringify(v.plan), v.source, v.at);
     return base + 1;
+  }
+
+  versionList(id: string) {
+    return this.all('SELECT number, source, at FROM versions WHERE project_id = ? ORDER BY number DESC', id)
+      .map((row) => {
+        if (!isEntry(row)) throw new Error('版本信息损坏');
+        return row;
+      });
+  }
+  shareOf(id: string) {
+    const row = this.one('SELECT number, token FROM shares WHERE project_id = ?', id);
+    if (!row) return null;
+    if (!isShare(row)) throw new Error('分享信息损坏');
+    return row;
+  }
+  share(id: string, number: number, token: string) {
+    this.run('INSERT INTO shares(project_id, number, token) VALUES (?, ?, ?)', id, number, token);
+  }
+  revoke(id: string, token: string) {
+    return this.run('DELETE FROM shares WHERE project_id = ? AND token = ?', id, token).changes;
+  }
+  sharedVersion(token: string) {
+    const row = this.one(`SELECT v.number, v.html FROM shares s
+      JOIN versions v ON v.project_id = s.project_id AND v.number = s.number WHERE s.token = ?`, token);
+    return isSnapshot(row) ? { number: row.number, html: row.html } : null;
+  }
+
+  // 每个项目只保留最近一次试跑凭证，不在服务器存未保存的源码草稿。
+  prepareTrial(id: string, ticket: string, fingerprint: string, now: number) {
+    this.run('INSERT OR REPLACE INTO version_trials VALUES (?, ?, ?, ?)', id, ticket, fingerprint, now);
+  }
+  consumeTrial(id: string, ticket: string, fingerprint: string, earliest: number, latest: number) {
+    return this.run(`DELETE FROM version_trials WHERE project_id = ? AND ticket = ?
+      AND fingerprint = ? AND started BETWEEN ? AND ?`, id, ticket, fingerprint, earliest, latest).changes;
   }
 
   // ---------- 任务 ----------

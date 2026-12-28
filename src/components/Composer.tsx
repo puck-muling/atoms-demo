@@ -34,7 +34,7 @@ export function Composer(props: {
 
   return (
     <form
-      className={props.home ? 'composer hero-form slab' : 'composer'}
+      className={props.home ? 'composer hero-form slab' : 'composer slab'}
       data-lit={props.home || undefined}
       onSubmit={(e) => {
         e.preventDefault();
@@ -58,20 +58,20 @@ export function Composer(props: {
           }
         }}
       />
-      <div className="composer-bar" data-wide={chatOnly || silent}>
+      <div className="composer-bar" data-wide={chatOnly || silent || (busy && props.busyAction.length > 6)}>
         <fieldset className="modes">
           <legend className="sr">选择模式</legend>
           {MODES.map((m) => {
             const closed = m.id === 'fast' && fastClosed;
             return (
-              <label key={m.id} data-time={props.home ? m.time : undefined} title={closed ? '今天的次数用完了' : `${MODEL_LABEL[m.model]}，做一个${m.time}`}>
-                <input type="radio" name={group} aria-label={props.home ? `${m.label}，${m.time}` : undefined} checked={m.id === mode} disabled={closed || (props.home && busy)} onChange={() => props.onMode(m.id)} />
+              <label key={m.id} data-time={m.time} title={closed ? '今天的次数用完了' : `${MODEL_LABEL[m.model]}，做一个${m.time}`}>
+                <input type="radio" name={group} aria-label={`${m.label}，${m.time}`} checked={m.id === mode} disabled={closed || (props.home && busy)} onChange={() => props.onMode(m.id)} />
                 <span>{m.label}</span>
               </label>
             );
           })}
         </fieldset>
-        <button className={props.home ? 'go' : 'button'} type="submit" disabled={!ready}>
+        <button className="go" type="submit" disabled={!ready}>
           {busy ? props.busyAction
             : silent ? '今天的消息次数用完了'
               : chatOnly ? '今天的制作次数用完了，还能聊天' : props.action}

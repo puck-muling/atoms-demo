@@ -2,16 +2,19 @@ import assert from 'node:assert/strict';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { workspaceView } from '../src/components/workspace-view.ts';
+import { checkConstraints } from '../scripts/check-constraints.mjs';
 import { checkHtml, splitReply } from '../src/lib/app-html.ts';
 import { dataBytes, readAppData } from '../src/lib/app-data.ts';
 import { keepData, type KeeperState } from '../src/lib/data-keeper.ts';
 import { fileName, standalone } from '../src/lib/download.ts';
 import { buildSrcDoc, readFrameMessage } from '../src/lib/sandbox.ts';
-import { judgeTrial } from '../src/lib/trial.ts';
+import { parseStreamEvent } from '../src/lib/client.ts';
+import { judgeTrial, parseTrialInput } from '../src/lib/trial.ts';
 import type { AppData, TrialResult } from '../src/lib/types.ts';
 import { checkScriptSyntax } from '../src/server/check.ts';
 import { openDatabase, type Migration } from '../src/server/database.ts';
@@ -22,7 +25,9 @@ import { Cancelled, streamChat } from '../src/server/models.ts';
 import { parsePlan } from '../src/server/plan.ts';
 import { codeMessages, repairMessages } from '../src/server/prompts.ts';
 import { Quota, type Who } from '../src/server/quota.ts';
-import { Store } from '../src/server/store.ts';
+import { ownerOf, store, Store } from '../src/server/store.ts';
+import { isCatalog, isSnapshot, isShare, isTicket, parseCommand } from '../src/lib/versions.ts';
+import { changeVersion, readVersions } from '../src/server/versions.ts';
 import { identify, networkOf } from '../src/server/visitor.ts';
 
 const HTML = '<!DOCTYPE html>\n<html><head></head><body><p>好</p></body></html>';
@@ -753,4 +758,150 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
     currentHtml: HTML, kind: 'runtime', error: 'x'.repeat(400),
   });
   assert.ok(msgs[1].content.includes('<error_data>') && !msgs[1].content.includes('x'.repeat(305)));
+});
+
+test('边界校验：trial 上报与 NDJSON 流式事件拒绝畸形输入', () => {
+  assert.deepEqual(parseTrialInput({ runId: ' r1 ', ok: true }), { runId: 'r1', result: { ok: true } });
+  assert.deepEqual(parseTrialInput({ runId: 'r2', ok: false, kind: 'runtime', error: '' }), {
+    runId: 'r2', result: { ok: false, kind: 'runtime', error: '试运行没有通过。' },
+  });
+  assert.equal(parseTrialInput({ ok: true }), null);
+  assert.equal(parseTrialInput({ runId: '  ', ok: true }), null);
+  assert.equal(parseTrialInput({ runId: 'r3', ok: false, kind: 'unknown-kind' }), null);
+  assert.equal(parseTrialInput(['not-an-object']), null);
+
+  assert.equal(parseStreamEvent('   '), null);
+  assert.deepEqual(parseStreamEvent(JSON.stringify({ t: 'thinking' })), { t: 'thinking' });
+  assert.deepEqual(parseStreamEvent(JSON.stringify({ t: 'delta', text: 'hi' })), { t: 'delta', text: 'hi' });
+  assert.throws(() => parseStreamEvent(JSON.stringify({ t: 'delta', text: 123 })));
+  assert.throws(() => parseStreamEvent(JSON.stringify({ t: 'unknown' })));
+  assert.throws(() => parseStreamEvent(JSON.stringify({ t: 'model', step: 'bogus', use: { model: 'minimax-m3', fallback: null } })));
+  assert.throws(() => parseStreamEvent(JSON.stringify({ t: 'run', run: { id: 'r1' } })));
+});
+
+test('静态约束守卫：当前仓库通过，新增 any、裸 JSON.parse 断言或缺失无头隔离参数时必拦', () => {
+  assert.deepEqual(checkConstraints(process.cwd()), []);
+
+  const fake = mkdtempSync(join(tmpdir(), 'shunshou-constraints-'));
+  try {
+    mkdirSync(join(fake, 'src/lib'), { recursive: true });
+    mkdirSync(join(fake, 'tests'), { recursive: true });
+    writeFileSync(join(fake, 'src/lib/bad.ts'), 'export const x: any = JSON.parse("{}") as { a: number };\n');
+    const badEndpoint = ['127.0.0.1', String(9300 + 33)].join(':');
+    writeFileSync(join(fake, 'tests/browser.mjs'), `const url = "http://${badEndpoint}";\n`);
+
+    const issues = checkConstraints(fake);
+    assert.equal(issues.length, 7);
+    assert.ok(issues.some((m) => m.includes('src/lib/bad.ts:1') && m.includes('any')));
+    assert.ok(issues.some((m) => m.includes('src/lib/bad.ts:1') && m.includes('JSON.parse')));
+    assert.ok(issues.some((m) => m.includes('--headless=new')));
+    assert.ok(issues.some((m) => m.includes('9333')));
+  } finally {
+    rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test('工作台：新代码到达前保留预览，不能把旧版当成正在写的代码', () => {
+  for (const stage of ['planned', 'coding', 'repairing'] as const) {
+    assert.deepEqual(workspaceView(stage, '', '旧版', null, false), { tab: 'preview', selected: 'preview', code: '' });
+    assert.equal(workspaceView(stage, '新版', '旧版', null, false).selected, 'code');
+    assert.equal(workspaceView(stage, '新版', '旧版', 'preview', false).selected, 'preview');
+  }
+  for (const stage of ['failed', 'interrupted', 'replied'] as const) {
+    assert.equal(workspaceView(stage, '未通过', '旧版', 'code', false).code, '旧版');
+    assert.equal(workspaceView(stage, '', '旧版', 'code', false).selected, 'code');
+  }
+  assert.equal(workspaceView('done', '', '新版', null, false).selected, 'preview');
+});
+
+test('工作台：手机当前选项只跟随可见面板', () => {
+  assert.equal(workspaceView('coding', '新代码', null, null, true).selected, 'chat');
+  assert.equal(workspaceView('trial', '新代码', null, 'preview', true).selected, 'chat');
+  assert.equal(workspaceView('trial', '新代码', null, 'code', false).selected, 'code');
+});
+
+test('第三版：版本指令、公开快照和目录只接收完整且合法的字段', () => {
+  const token = crypto.randomUUID();
+  assert.ok(parseCommand({ action: 'prepare', base: 2, change: { restore: 1 } }));
+  assert.ok(parseCommand({ action: 'save', base: 1, change: { html: HTML }, ticket: token, ok: true }));
+  assert.ok(parseCommand({ action: 'revoke', token }));
+  assert.ok(isCatalog({ share: { number: 1, token }, versions: [{ number: 1, at: Date.now(), source: 'manual' }] }));
+  assert.ok(!isCatalog({ share: null, versions: [{ number: 1, at: 1, source: '__proto__' }] }));
+  assert.ok(!isSnapshot({ number: 1, html: {} }));
+  for (const value of [null, [], {}, { action: 'share', base: 1.1 }, { action: 'share', base: '2' },
+    { action: 'revoke', token: 'x' }, { action: 'prepare', base: 1, change: { restore: 1 } },
+    { action: 'prepare', base: 2, change: { html: HTML, restore: 1 } },
+    { action: 'prepare', base: 2, change: { html: 'x'.repeat(120001) } },
+    { action: 'save', base: 1, change: { html: HTML }, ticket: token, ok: false }]) {
+    assert.equal(parseCommand(value), null);
+  }
+});
+
+test('第三版：版本冲突、试运行凭证绑定、历史数据保留、分享隔离与撤销', async (t) => {
+  await withHarness(() => assert.fail('不用模型'), async () => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const who = { visitor: 'owner', ip: 'local' };
+    const other = { visitor: 'other', ip: 'local' };
+    const db = store();
+    const id = 'tool';
+    db.createProject({ id, title: '原版', currentVersion: 0, owner: ownerOf(who.visitor), createdAt: 1, openedAt: 1 });
+    const plan = { title: '工具', features: ['a'], dropped: [], voice: { needed: false, lines: [] } };
+    db.commitVersion({ projectId: id, html: HTML, source: 'create', plan, at: Date.now() }, 0);
+    db.saveData(id, { data: { n: '4' }, writer: 'tab', seq: 1, revision: 0 });
+    const before = db.getData(id);
+    assert.throws(() => readVersions(id, other, null), /找不到/);
+    assert.throws(() => readVersions(id, who, '01'), /版本号/);
+    assert.throws(() => changeVersion(id, other, { action: 'share', base: 1 }), /找不到/);
+    const share = changeVersion(id, who, { action: 'share', base: 1 });
+    assert.ok(isShare(share));
+    const change = { html: HTML.replace('好', '更新') };
+    const input = { action: 'prepare', base: 1, change } as const;
+    assert.throws(() => changeVersion(id, who, { ...input, change: { html: '<body>' } }), /没.*写完/);
+    const ready = changeVersion(id, who, input);
+    assert.ok(isTicket(ready));
+    const save = { ...input, action: 'save', ok: true, ticket: ready.ticket } as const;
+    assert.throws(() => changeVersion(id, who, save), /失效/);
+    t.mock.timers.tick(4000);
+    assert.throws(() => changeVersion(id, who, { ...save, change: { html: HTML + ' ' } }), /失效/);
+    assert.deepEqual(changeVersion(id, who, save), { number: 2, title: '工具' });
+    assert.throws(() => changeVersion(id, who, save), /版本已变化/);
+    assert.deepEqual(db.sharedVersion(share.token), { number: 1, html: HTML });
+    assert.throws(() => changeVersion(id, who, { action: 'share', base: 2 }), /先撤销/);
+    const restore = { ...input, base: 2, change: { restore: 1 } };
+    const check = changeVersion(id, who, restore);
+    assert.ok(isTicket(check));
+    t.mock.timers.tick(4000);
+    changeVersion(id, who, { ...restore, action: 'save', ok: true, ticket: check.ticket });
+    assert.deepEqual(db.versionList(id).map((row) => row.source), ['restore', 'manual', 'create']);
+    assert.deepEqual(db.getData(id), before);
+    assert.deepEqual(readVersions(id, who, '3'), { number: 3, html: HTML });
+    assert.throws(() => changeVersion(id, other, { action: 'revoke', token: share.token }), /找不到/);
+    changeVersion(id, who, { action: 'revoke', token: share.token });
+    assert.equal(db.sharedVersion(share.token), null);
+    const again = changeVersion(id, who, { action: 'share', base: 3 });
+    assert.ok(isShare(again) && again.token !== share.token);
+    db.deleteProject(id);
+    assert.equal(db.sharedVersion(again.token), null);
+  });
+});
+
+test('第三版：旧项目库自动备份，已有版本可继续访问', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shunshou-upgrade-'));
+  const path = join(dir, 'app.db');
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE projects(id TEXT PRIMARY KEY);
+    CREATE TABLE versions(project_id TEXT, number INTEGER, html TEXT, source TEXT, at INTEGER, PRIMARY KEY(project_id, number));
+    INSERT INTO projects VALUES ('p');
+    INSERT INTO versions VALUES ('p',1,'old','create',1);
+    PRAGMA user_version=1;`);
+  old.close();
+  const db = new Store(path);
+  assert.deepEqual(db.versionList('p').map((v) => v.number), [1]);
+  db.share('p', 1, crypto.randomUUID());
+  assert.equal(db.shareOf('p')?.number, 1);
+  db.close();
+  const backup = new DatabaseSync(path + '.v1.bak', { readOnly: true });
+  assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 1);
+  assert.equal(backup.prepare('SELECT html FROM versions').get()?.html, 'old');
+  backup.close();
 });

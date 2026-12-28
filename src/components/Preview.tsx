@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, type ReactNode } from 'react';
+import { memo } from 'react';
 import type { KeeperState } from '@/lib/data-keeper';
 import { MAX_APP_DATA } from '@/lib/limits';
 import { SANDBOX } from '@/lib/sandbox';
@@ -33,7 +33,7 @@ const DATA_TEXT: Record<Exclude<KeeperState, 'saved'>, string> = {
   replaced: '这个小工具在别的标签页里改过，已经换成最新的数据。你在这里刚改的那一下没有存上，请再改一次。',
 };
 
-export function Preview({ live, trial, phone, error, onDismiss, dataState, onDismissData, emptyText, children, ...hooks }: {
+export function Preview({ live, trial, phone, error, onDismiss, dataState, onDismissData, emptyText, busy, ...hooks }: {
   live: Frame | null;
   trial: Frame | null;
   phone: boolean;
@@ -42,12 +42,10 @@ export function Preview({ live, trial, phone, error, onDismiss, dataState, onDis
   dataState: KeeperState;
   onDismissData: () => void;
   emptyText: string;
-  /** 显示在小工具上方的提示。 */
-  children?: ReactNode;
+  busy: boolean;
 } & FrameHooks) {
   return (
     <div className="preview">
-      {children}
       {error && (
         <div className="strip bad" role="alert">
           <p>小工具运行时报错：{error}</p>
@@ -61,7 +59,9 @@ export function Preview({ live, trial, phone, error, onDismiss, dataState, onDis
         </div>
       )}
       <div className="stage" data-phone={phone}>
-        {!live && <div className="empty"><p>{emptyText}</p></div>}
+        {!live && <div className="empty awaiting" role="status" aria-busy={busy}>
+          <p>{emptyText}</p>
+        </div>}
         {[live, trial].filter((f): f is Frame => !!f).map((frame) => (
           <div className="screen" key={frame.key} data-hidden={frame !== live}>
             <Sandboxed frame={frame} hidden={frame !== live} {...hooks} />

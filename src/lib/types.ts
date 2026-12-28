@@ -1,5 +1,7 @@
-export type ModeId = 'standard' | 'deep' | 'fast';
-export type ModelId = 'minimax-m3' | 'minimax-m4' | 'deepseek-flash';
+export const MODE_IDS = ['standard', 'deep', 'fast'] as const;
+export type ModeId = (typeof MODE_IDS)[number];
+export const MODEL_IDS = ['minimax-m3', 'minimax-m4', 'deepseek-flash'] as const;
+export type ModelId = (typeof MODEL_IDS)[number];
 
 /** 要做的东西。跟着版本一起保存，相当于长期记忆。 */
 export type Plan = {
@@ -17,19 +19,22 @@ export type Verdict =
 export type Kind = Verdict['kind'];
 
 /** replied：回答完或问完了，没有写代码。后续接入配音和自动修复时，在 planned 之后加 voicing，在 trial 之后加 repairing。 */
-export type RunStage =
-  | 'queued'
-  | 'planning'
-  | 'planned'
-  | 'coding'
-  | 'trial'
-  | 'repairing'
-  | 'done'
-  | 'replied'
-  | 'failed'
-  | 'interrupted';
+export const RUN_STAGES = [
+  'queued',
+  'planning',
+  'planned',
+  'coding',
+  'trial',
+  'repairing',
+  'done',
+  'replied',
+  'failed',
+  'interrupted',
+] as const;
+export type RunStage = (typeof RUN_STAGES)[number];
 
-export type StepId = 'plan' | 'code' | 'check' | 'repair' | 'trial';
+export const STEP_IDS = ['plan', 'code', 'check', 'repair', 'trial'] as const;
+export type StepId = (typeof STEP_IDS)[number];
 
 /** 某一步实际用了哪个模型；换过备用模型时写明原因。 */
 export type ModelUse = {

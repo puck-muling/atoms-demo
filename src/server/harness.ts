@@ -49,7 +49,7 @@ const view = (run: Run): RunView => {
 };
 
 /** 不是本人的项目，和不存在一样回答，不透露它存在。 */
-function projectOf(id: string, who: Who): Project {
+export function projectOf(id: string, who: Who): Project {
   const project = store().getProject(id);
   if (!project || project.owner !== ownerOf(who.visitor)) throw new HttpError(404, '找不到这个项目。');
   return project;

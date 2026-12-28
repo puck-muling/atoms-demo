@@ -14,6 +14,8 @@ export async function launch() {
   console.log('临时浏览器目录', userDataDir);
   const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
     '--headless=new',
+    // 无头窗口与模拟手机使用相同比例，避免隔离框在独立进程里被二次缩放。
+    ...(PHONE ? ['--force-device-scale-factor=2'] : []),
     '--remote-debugging-port=0',
     `--user-data-dir=${userDataDir}`,
     '--no-first-run',

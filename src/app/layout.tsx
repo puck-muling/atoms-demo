@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import './landing.css';
+import './versions.css';
 
 export const metadata: Metadata = {
   title: '顺手',
