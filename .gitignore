@@ -4,7 +4,7 @@ next-env.d.ts
 *.tsbuildinfo
 .env*
 keys.env
-data/
+/data/
 .claude/
 tests/output/
 .DS_Store

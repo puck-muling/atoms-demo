@@ -1,12 +1,12 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { MODEL_LABEL } from '@/lib/modes';
+import { MODEL_LABEL, modeOf } from '@/lib/modes';
 import type { ModelUse, RunView, StepId } from '@/lib/types';
 import { Tape } from './Tape';
 
-/** 正在进行的这一步的实时情况。 */
-export type Live = { step: StepId; startedAt: number; thinking: boolean; note: string; lines: number };
+/** 正在进行的这一步的实时情况。began 是整个任务开始的时间。 */
+export type Live = { step: StepId; startedAt: number; began: number; thinking: boolean; note: string; lines: number };
 
 type StepState = 'waiting' | 'active' | 'done' | 'failed';
 
@@ -32,7 +32,11 @@ function stateOf(run: RunView, step: StepId): StepState {
   return active[run.stage] ? 'active' : 'failed';
 }
 
-const seconds = (ms: number) => `${ms < 9950 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)} 秒`;
+const seconds = (ms: number) => {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} 秒`;
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+};
 
 function Elapsed({ since }: { since: number }) {
   const [now, setNow] = useState(since);
@@ -51,7 +55,9 @@ const fallbackText = (use: ModelUse | undefined) =>
     ? `${MODEL_LABEL[use.fallback.from]} 没做成（${use.fallback.reason}），已换 ${MODEL_LABEL[use.model]} 重做这一步。`
     : null;
 
-export function RunCard({ run, live, previous, latest, busy, onRetry }: {
+const total = (run: RunView) => Object.values(run.timings).reduce((sum, ms) => sum + ms, 0);
+
+export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: {
   run: RunView;
   live: Live | null;
   /** 上一个版本的功能清单，用来标出这次新增或改过的条目。 */
@@ -59,17 +65,40 @@ export function RunCard({ run, live, previous, latest, busy, onRetry }: {
   latest: boolean;
   busy: boolean;
   onRetry: () => void;
+  /** 点了建议或选项。只填进输入框，由用户自己发送。 */
+  onPick: (text: string) => void;
 }) {
   const ended = run.stage === 'failed' || run.stage === 'interrupted';
-  const refused = !!run.plan?.unsupported;
   const note = live?.note || run.note;
+  const swappedPlan = fallbackText(run.models.plan);
 
+  // 回答和反问：没有步骤，直接显示文字。
+  if (run.stage === 'replied') {
+    return (
+      <article className="run" data-kind={run.kind}>
+        <p className="ask">{run.prompt}</p>
+        <p className="reply">{run.reply}</p>
+        {latest && run.suggestions.length > 0 && (
+          <ul className="picks" aria-label={run.kind === 'ask' ? '选一个，或者自己写' : '接下来可以'}>
+            {run.suggestions.map((s) => <li key={s}><button type="button" className="quiet" onClick={() => onPick(s)}>{s}</button></li>)}
+          </ul>
+        )}
+        {latest && run.kind === 'ask' && <p className="by">点一个填进输入框，也可以自己写。</p>}
+        {swappedPlan && <p className="by">{swappedPlan}</p>}
+        <p className="by">{run.models.plan && MODEL_LABEL[run.models.plan.model]}，{seconds(total(run))}</p>
+      </article>
+    );
+  }
+
+  // 判断出要做之前，只显示第一步。
+  const steps = run.kind === 'build' ? STEPS : STEPS.slice(0, 1);
   return (
-    <article className="run">
+    <article className="run" data-kind={run.kind}>
       <p className="ask">{run.prompt}</p>
+      {run.reply && <p className="reply">{run.reply}</p>}
 
       <ol className="steps">
-        {STEPS.map(({ id, name }) => {
+        {steps.map(({ id, name }) => {
           const state = stateOf(run, id);
           const use = run.models[id];
           const time = run.timings[id];
@@ -77,7 +106,7 @@ export function RunCard({ run, live, previous, latest, busy, onRetry }: {
           const swapped = fallbackText(use);
           return (
             <li key={id} data-step={id} data-state={state}>
-              <span className="step-name">{name}</span>
+              <span className="step-name">{run.kind === 'build' ? name : '看看你要什么'}</span>
               <span className="step-model">{use && MODEL_LABEL[use.model]}</span>
               <span className="step-time">
                 {active && live
@@ -92,8 +121,11 @@ export function RunCard({ run, live, previous, latest, busy, onRetry }: {
           );
         })}
       </ol>
+      {live && run.kind === 'build' && (
+        <p className="spent">已用 <Elapsed since={live.began} />，{modeOf(run.mode).label}模式做一个{modeOf(run.mode).time}</p>
+      )}
 
-      {run.plan && !refused && (
+      {run.plan && (
         <details className="plan" open={latest}>
           <summary>功能清单，{run.plan.features.length} 条</summary>
           <ul>
@@ -112,14 +144,13 @@ export function RunCard({ run, live, previous, latest, busy, onRetry }: {
 
       {note && !ended && <p className="note">{note}</p>}
 
-      {run.stage === 'done' && <p className="result">版本 {run.resultVersion}，可以试用了</p>}
+      {run.stage === 'done' && <p className="result">做好了，版本 {run.resultVersion}，用了 {seconds(total(run))}</p>}
       {ended && (
         <div className="failure" role="alert">
           <p>{run.error}</p>
           {run.baseVersion > 0 && <p>右边还是版本 {run.baseVersion}，没有变。</p>}
-          {latest && !refused && (run.retriesLeft > 0
-            ? <button type="button" className="button" onClick={onRetry} disabled={busy}>重试</button>
-            : <p>已经重试过几次了，换个说法重新提一次要求。</p>)}
+          {latest && run.retriesLeft > 0 && <button type="button" className="button" onClick={onRetry} disabled={busy}>重试</button>}
+          {latest && run.retryOf && run.retriesLeft === 0 && <p>已经重试过几次了，换个说法重新提一次要求。</p>}
         </div>
       )}
     </article>

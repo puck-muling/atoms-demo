@@ -1,6 +1,6 @@
 {
   "name": "shunshou",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --conditions=react-server --test tests/unit.test.ts",
     "test:e2e": "node tests/e2e-mock.mjs",
-    "test:limits": "node tests/e2e-limits.mjs"
+    "test:limits": "node tests/e2e-limits.mjs",
+    "test:data": "node tests/e2e-data.mjs"
   },
   "engines": {
     "node": ">=22"

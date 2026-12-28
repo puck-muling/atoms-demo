@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import puppeteer from 'puppeteer-core';
 
 /** 自己启动再连上去：puppeteer 默认会关掉隔离框独立进程，那样测出来的和用户的浏览器不一样。 */
+export const PHONE = process.env.VIEW === 'phone';
+const viewport = PHONE ? { width: 390, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 } : { width: 1360, height: 860 };
+
 export async function launch() {
   const userDataDir = mkdtempSync(join(process.env.PROFILE_ROOT || tmpdir(), 'shunshou-chrome-'));
   console.log('临时浏览器目录', userDataDir);
@@ -31,7 +34,7 @@ export async function launch() {
     });
     chrome.once('exit', () => reject(new Error('浏览器没有启动')));
   });
-  const browser = await puppeteer.connect({ browserWSEndpoint, defaultViewport: { width: 1360, height: 860 } });
+  const browser = await puppeteer.connect({ browserWSEndpoint, defaultViewport: viewport });
   return { browser, stop: () => chrome.kill('SIGKILL') };
 }
 
@@ -48,8 +51,16 @@ export async function startFromHome(page, base, prompt, mode) {
 export const pickMode = (page, name) => page.evaluate((n) => {
   [...document.querySelectorAll('.modes label')].find((l) => l.innerText.trim() === n).click();
 }, name);
+/** 手机上聊天和预览只能看见一个，点上面的标签切换。电脑上两边都在，不用切。 */
+export async function see(page, name) {
+  if (!PHONE) return;
+  await page.evaluate((n) => [...document.querySelectorAll('.tab')].find((b) => b.innerText === n).click(), name);
+  // 隔离框在另一个进程里，切换后要等画面更新，点击才会落到它上面。
+  await new Promise((r) => setTimeout(r, 200));
+}
 export async function edit(page, prompt) {
-  await page.waitForFunction(() => !document.querySelector('.composer button[type=submit]').innerText.includes('正在'));
+  await page.waitForFunction(() => !document.querySelector('.composer button[type=submit]').textContent.includes('正在'));
+  await see(page, '聊天');
   await page.type('.composer textarea', prompt);
   await page.click('.composer button[type=submit]');
 }
@@ -57,11 +68,17 @@ export async function edit(page, prompt) {
 export async function settle(page, n, timeout = 60_000) {
   await page.waitForFunction((count) => {
     const cards = document.querySelectorAll('.run');
-    return cards.length === count && cards[count - 1].querySelector('.result, .failure');
+    const last = cards[count - 1];
+    return cards.length === count && (last.querySelector('.result, .failure') || ['answer', 'ask'].includes(last.dataset.kind));
   }, { timeout, polling: 100 }, n);
-  return page.$$eval('.run', (els) => els.at(-1).innerText);
+  const open = await page.$eval('.work', (w) => w.dataset.chat);
+  await see(page, '聊天');
+  const card = await page.$$eval('.run', (els) => els.at(-1).innerText);
+  if (open === 'false') await see(page, '预览');
+  return card;
 }
 export async function liveFrame(page) {
+  await see(page, '预览');
   const el = await page.waitForSelector('iframe[data-role=live]', { timeout: 10_000 });
   const frame = await el.contentFrame();
   await frame.waitForSelector('body *', { timeout: 10_000 });

@@ -1,17 +1,20 @@
 import 'server-only';
-import type { Plan, RunStage, RunView } from '../lib/types.ts';
-import { isActive } from './runs.ts';
+import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { AppData, Plan, ProjectSummary, RunView, SavedData } from '../lib/types.ts';
+import { dataFile, openDatabase, transaction, type Migration } from './database.ts';
+import { BUSY, isActive } from './runs.ts';
 
-/** 字段对应以后的数据表。换成 SQLite 时只重写这个文件里的 MemoryStore。 */
 export type Project = {
   id: string;
-  /** 匿名访客编号。只有本人能读写这个项目。 */
-  visitorId: string;
+  /** 匿名访客编号的摘要。只有本人能读写这个项目。 */
+  owner: string;
   title: string;
   currentVersion: number;
   createdAt: number;
+  openedAt: number;
 };
-export type Message = { projectId: string; role: 'user' | 'assistant'; content: string; at: number };
+export type Message = { role: 'user' | 'assistant'; content: string };
 export type Version = {
   projectId: string;
   number: number;
@@ -22,94 +25,234 @@ export type Version = {
 };
 export type Run = RunView & {
   projectId: string;
-  visitorId: string;
+  owner: string;
+  /** 用户这句话在对话里的编号，规划时只看它之前的几条。 */
+  messageId: number;
+  /** 这句话是在回答哪一次反问。 */
+  answers: string | null;
+  /** 这次任务已经扣过制作次数，重试时不再扣。 */
+  charged: boolean;
   /** 这次任务已经占用过 DeepSeek 当天的名额，不再重复扣。 */
   usedDeepseek: boolean;
-  /** 通过格式检查、等试运行结果的网页。没通过试运行就不会变成版本。 */
+  /** 没做成的类型，写进日志用，不含任何原文。 */
+  failure: string | null;
+  /** 通过格式检查、等试运行结果的网页。任务一结束就清掉。 */
   candidate: string | null;
   stageAt: number;
   touchedAt: number;
 };
+/** 是谁存的、第几次存。同一个页面后发的可以盖先发的，不算冲突。 */
+export type Write = { data: AppData; revision: number; writer: string; seq: number };
 
-export interface Store {
-  createProject(p: Project): Promise<void>;
-  getProject(id: string): Promise<Project | null>;
-  addMessage(m: Message): Promise<void>;
-  recentUserMessages(projectId: string, limit: number): Promise<string[]>;
-  getVersion(projectId: string, number: number): Promise<Version | null>;
+/** 编号等于登录凭据，库里只存摘要，拿到数据库也冒充不了别人。 */
+export const ownerOf = (visitor: string) => createHash('sha256').update(visitor).digest('hex').slice(0, 32);
+
+const MIGRATIONS: Migration[] = [
+  (db) => db.exec(`
+    CREATE TABLE projects (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, current_version INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, opened_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX projects_owner ON projects (owner, opened_at);
+    CREATE INDEX projects_opened ON projects (opened_at);
+    CREATE TABLE messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+      role TEXT NOT NULL, content TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX messages_project ON messages (project_id, id);
+    CREATE TABLE versions (
+      project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE, number INTEGER NOT NULL,
+      html TEXT NOT NULL, plan TEXT NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL,
+      PRIMARY KEY (project_id, number)
+    ) STRICT;
+    CREATE TABLE runs (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+      project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE, owner TEXT NOT NULL,
+      stage TEXT NOT NULL, touched_at INTEGER NOT NULL, candidate TEXT, detail TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX runs_project ON runs (project_id, seq);
+    CREATE INDEX runs_stage ON runs (stage);
+    CREATE TABLE app_data (
+      project_id TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE, revision INTEGER NOT NULL,
+      writer TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+  `),
+];
+
+type Row = Record<string, string | number | null>;
+const inBusy = `stage IN (${BUSY.map((s) => `'${s}'`).join(', ')})`;
+
+const toProject = (r: Row) => ({
+  id: r.id, owner: r.owner, title: r.title, currentVersion: r.current_version, createdAt: r.created_at, openedAt: r.opened_at,
+}) as Project;
+const toRun = (r: Row) => ({
+  ...JSON.parse(r.detail as string),
+  id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: r.candidate,
+}) as Run;
+/** 有单独一列的字段不重复写进 detail。 */
+const detailOf = ({ id: _i, projectId: _p, owner: _o, stage: _s, touchedAt: _t, candidate: _c, ...detail }: Run) => JSON.stringify(detail);
+
+/** 项目、对话、版本、任务和小工具数据。全是同步读写，要一起生效的几步放进 tx。 */
+export class Store {
+  private readonly db: DatabaseSync;
+
+  constructor(file: string) {
+    this.db = openDatabase(file, MIGRATIONS);
+  }
+
+  tx<T>(work: () => T): T {
+    return transaction(this.db, work);
+  }
+  private all(sql: string, ...args: (string | number)[]) {
+    return this.db.prepare(sql).all(...args) as Row[];
+  }
+  private one(sql: string, ...args: (string | number)[]) {
+    return this.db.prepare(sql).get(...args) as Row | undefined;
+  }
+  private run(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).run(...args);
+  }
+
+  // ---------- 项目 ----------
+
+  createProject(p: Project): void {
+    this.run('INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?)', p.id, p.owner, p.title, p.currentVersion, p.createdAt, p.openedAt);
+  }
+  getProject(id: string): Project | null {
+    const row = this.one('SELECT * FROM projects WHERE id = ?', id);
+    return row ? toProject(row) : null;
+  }
+  listProjects(owner: string): ProjectSummary[] {
+    return this.all('SELECT * FROM projects WHERE owner = ? ORDER BY opened_at DESC, created_at DESC', owner)
+      .map(toProject).map(({ id, title, currentVersion, openedAt }) => ({ id, title, currentVersion, openedAt }));
+  }
+  countProjects(owner?: string): number {
+    return Number((owner === undefined
+      ? this.one('SELECT count(*) AS n FROM projects')
+      : this.one('SELECT count(*) AS n FROM projects WHERE owner = ?', owner))!.n);
+  }
+  openedNow(id: string): void {
+    this.run('UPDATE projects SET opened_at = ? WHERE id = ?', Date.now(), id);
+  }
+  deleteProject(id: string): void {
+    this.run('DELETE FROM projects WHERE id = ?', id);
+  }
+  /** 清掉这个时间以后没打开过的项目。正在做的不清。 */
+  dropUnopened(before: number): number {
+    return Number(this.run(
+      `DELETE FROM projects WHERE opened_at < ? AND id NOT IN (SELECT project_id FROM runs WHERE ${inBusy})`, before).changes);
+  }
+  /** 腾位置：清掉最久没打开、又从没做出过小工具的那一个。没有可清的返回 false。 */
+  dropEmptiest(before: number, owner?: string): boolean {
+    const row = this.one(
+      `SELECT id FROM projects WHERE current_version = 0 AND opened_at < ? ${owner === undefined ? '' : 'AND owner = ?'}
+       AND id NOT IN (SELECT project_id FROM runs WHERE ${inBusy}) ORDER BY opened_at LIMIT 1`,
+      before, ...(owner === undefined ? [] : [owner]));
+    if (row) this.deleteProject(row.id as string);
+    return !!row;
+  }
+
+  // ---------- 对话和版本 ----------
+
+  addMessage(projectId: string, m: Message): number {
+    return Number(this.run('INSERT INTO messages (project_id, role, content, at) VALUES (?, ?, ?, ?)',
+      projectId, m.role, m.content, Date.now()).lastInsertRowid);
+  }
+  /** 某一句之前最近的几条，按先后顺序。 */
+  history(projectId: string, before: number, limit: number): Message[] {
+    return this.all('SELECT role, content FROM messages WHERE project_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
+      projectId, before, limit).reverse() as unknown as Message[];
+  }
+  getVersion(projectId: string, number: number): Version | null {
+    const r = this.one('SELECT * FROM versions WHERE project_id = ? AND number = ?', projectId, number);
+    return r ? { projectId, number, html: r.html, plan: JSON.parse(r.plan as string), source: r.source, at: r.at } as Version : null;
+  }
   /** 只有当前版本仍是 base 时才写入，返回新版本号；否则返回 null。 */
-  commitVersion(v: Omit<Version, 'number'>, base: number): Promise<number | null>;
-  /** 名额够才登记。查和写必须一次做完，中间不能让别的请求插进来。 */
-  admitRun(run: Run, caps: { visitor: number; site: number }): Promise<'ok' | 'visitor' | 'site'>;
-  getRun(id: string): Promise<Run | null>;
-  listRuns(projectId: string): Promise<Run[]>;
-  updateRun(id: string, patch: Partial<Run>): Promise<Run>;
-  /** 只有处在 from 阶段才能推进，保证同一编号重复提交只执行一次。 */
-  claimRun(id: string, from: RunStage, to: RunStage): Promise<Run | null>;
-}
+  commitVersion(v: Omit<Version, 'number'>, base: number): number | null {
+    const moved = this.run('UPDATE projects SET current_version = ?, title = ? WHERE id = ? AND current_version = ?',
+      base + 1, v.plan.title, v.projectId, base);
+    if (!moved.changes) return null;
+    this.run('INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)', v.projectId, base + 1, v.html, JSON.stringify(v.plan), v.source, v.at);
+    return base + 1;
+  }
 
-class MemoryStore implements Store {
-  private projects = new Map<string, Project>();
-  private messages: Message[] = [];
-  private versions = new Map<string, Version>();
-  private runs = new Map<string, Run>();
+  // ---------- 任务 ----------
 
-  async createProject(p: Project) {
-    this.projects.set(p.id, p);
+  addRun(run: Run): void {
+    this.run('INSERT INTO runs (id, project_id, owner, stage, touched_at, candidate, detail) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      run.id, run.projectId, run.owner, run.stage, run.touchedAt, run.candidate, detailOf(run));
   }
-  async getProject(id: string) {
-    const project = this.projects.get(id);
-    return project ? { ...project } : null;
+  getRun(id: string): Run | null {
+    const row = this.one('SELECT * FROM runs WHERE id = ?', id);
+    return row ? toRun(row) : null;
   }
-  async addMessage(m: Message) {
-    this.messages.push(m);
+  listRuns(projectId: string): Run[] {
+    return this.all('SELECT * FROM runs WHERE project_id = ? ORDER BY seq', projectId).map(toRun);
   }
-  async recentUserMessages(projectId: string, limit: number) {
-    return this.messages
-      .filter((m) => m.projectId === projectId && m.role === 'user')
-      .slice(-limit)
-      .map((m) => m.content);
+  activeRuns(): Run[] {
+    return this.all(`SELECT * FROM runs WHERE ${inBusy}`).map(toRun).filter(isActive);
   }
-  async getVersion(projectId: string, number: number) {
-    return this.versions.get(`${projectId}:${number}`) ?? null;
-  }
-  async commitVersion(v: Omit<Version, 'number'>, base: number) {
-    const project = this.projects.get(v.projectId);
-    if (!project || project.currentVersion !== base) return null;
-    const number = base + 1;
-    this.versions.set(`${v.projectId}:${number}`, { ...v, number });
-    project.currentVersion = number;
-    project.title = v.plan.title;
-    return number;
-  }
-  async admitRun(run: Run, caps: { visitor: number; site: number }) {
-    const active = [...this.runs.values()].filter(isActive);
-    if (active.filter((r) => r.visitorId === run.visitorId).length >= caps.visitor) return 'visitor' as const;
-    if (active.length >= caps.site) return 'site' as const;
-    this.runs.set(run.id, { ...run });
-    return 'ok' as const;
-  }
-  // 一律返回副本，调用方不能靠改对象来存数据，换成数据库后行为一致。
-  async getRun(id: string) {
-    const run = this.runs.get(id);
-    return run ? { ...run } : null;
-  }
-  async listRuns(projectId: string) {
-    return [...this.runs.values()].filter((r) => r.projectId === projectId).map((r) => ({ ...r }));
-  }
-  async updateRun(id: string, patch: Partial<Run>) {
-    const run = this.runs.get(id);
+  updateRun(id: string, patch: Partial<Run>): Run {
+    const run = this.getRun(id);
     if (!run) throw new Error('run not found');
-    Object.assign(run, patch, { touchedAt: Date.now() });
-    return { ...run };
+    const next = { ...run, ...patch, touchedAt: Date.now() };
+    // 只有等试运行时才留着候选代码，没做成的不占地方。
+    if (next.stage !== 'trial') next.candidate = null;
+    this.run('UPDATE runs SET stage = ?, touched_at = ?, candidate = ?, detail = ? WHERE id = ?',
+      next.stage, next.touchedAt, next.candidate, detailOf(next), id);
+    return next;
   }
-  async claimRun(id: string, from: RunStage, to: RunStage) {
-    const run = this.runs.get(id);
-    if (!run || run.stage !== from) return null;
-    return this.updateRun(id, { stage: to, stageAt: Date.now() });
+  /** 只报告“还在做”。写代码时一秒一次，不重写整条记录。 */
+  touchRun(id: string): void {
+    this.run('UPDATE runs SET touched_at = ? WHERE id = ?', Date.now(), id);
+  }
+  /** 只有还处在 from 阶段才推进，保证重复提交只执行一次，过期的结果也不会盖掉后来的状态。 */
+  advance(id: string, from: Run['stage'], patch: Partial<Run>): Run | null {
+    return this.getRun(id)?.stage === from ? this.updateRun(id, patch) : null;
+  }
+  /** 服务刚启动时，上次没做完的都不会再有人接着做。 */
+  interruptAll(error: string): number {
+    const left = this.all(`SELECT id FROM runs WHERE ${inBusy}`);
+    left.forEach((r) => this.updateRun(r.id as string, { stage: 'interrupted', error, failure: '服务重启' }));
+    return left.length;
+  }
+
+  // ---------- 小工具的数据 ----------
+
+  getData(projectId: string): SavedData {
+    const row = this.one('SELECT revision, data FROM app_data WHERE project_id = ?', projectId);
+    return row ? { revision: Number(row.revision), data: JSON.parse(row.data as string) } : { revision: 0, data: {} };
+  }
+  /** 存成返回新的编号；这期间别的页面改过就返回 null，一个字都不写。 */
+  saveData(projectId: string, w: Write): number | null {
+    const row = this.one('SELECT revision, writer, seq, data FROM app_data WHERE project_id = ?', projectId);
+    const revision = Number(row?.revision ?? 0);
+    const mine = row?.writer === w.writer;
+    // 同一个页面先发的后到，已经有更新的了，不用再写。
+    if (mine && w.seq <= Number(row!.seq)) return revision;
+    if (w.revision !== revision && !mine) return null;
+    const data = JSON.stringify(w.data);
+    if (row?.data === data) return revision;
+    this.run(`INSERT INTO app_data VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET
+      revision = excluded.revision, writer = excluded.writer, seq = excluded.seq, data = excluded.data, at = excluded.at`,
+      projectId, revision + 1, w.writer, w.seq, data, Date.now());
+    return revision + 1;
+  }
+
+  close(): void {
+    this.db.close();
   }
 }
 
-// 各接口会被分开打包，挂在 globalThis 上才是同一份。
+export const RESTARTED = '服务重启了，这次没有做完，可以重试。';
+
+/** 各接口会被分开打包，挂在 globalThis 上才是同一份。第一次打开就是服务刚启动。 */
 const holder = globalThis as unknown as { __store?: Store };
-export const store: Store = (holder.__store ??= new MemoryStore());
+export function store(): Store {
+  if (!holder.__store) {
+    const opened = new Store(dataFile('app.db'));
+    opened.tx(() => opened.interruptAll(RESTARTED));
+    holder.__store = opened;
+  }
+  return holder.__store;
+}

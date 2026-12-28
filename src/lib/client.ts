@@ -31,6 +31,8 @@ const json = (body: unknown): RequestInit => ({
 export const get = async <T>(url: string): Promise<T> => (await request(url)).json();
 export const post = async <T>(url: string, body: unknown): Promise<T> => (await request(url, json(body))).json();
 
+export const remove = async (url: string): Promise<void> => { await request(url, { method: 'DELETE' }); };
+
 /** 逐行读事件，返回这一步结束时的任务状态。 */
 export async function stream(url: string, body: unknown, on: (event: StreamEvent) => void): Promise<RunView | null> {
   const res = await request(url, json(body));

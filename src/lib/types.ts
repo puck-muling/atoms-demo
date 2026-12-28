@@ -1,16 +1,22 @@
 export type ModeId = 'standard' | 'deep' | 'fast';
 export type ModelId = 'minimax-m3' | 'minimax-m4' | 'deepseek-flash';
 
-/** 规划步骤的结果。跟着版本一起保存，相当于长期记忆。 */
+/** 要做的东西。跟着版本一起保存，相当于长期记忆。 */
 export type Plan = {
   title: string;
   features: string[];
   dropped: string[];
   voice: { needed: boolean; lines: string[] };
-  unsupported: string | null;
 };
 
-/** 后续接入配音和自动修复时，在 planned 之后加 voicing，在 trial 之后加 repairing。 */
+/** 规划这一步的结论：直接回答、反问一句，还是动手做。 */
+export type Verdict =
+  | { kind: 'answer'; reply: string; suggestions: string[] }
+  | { kind: 'ask'; reply: string; suggestions: string[] }
+  | { kind: 'build'; reply: string; plan: Plan };
+export type Kind = Verdict['kind'];
+
+/** replied：回答完或问完了，没有写代码。后续接入配音和自动修复时，在 planned 之后加 voicing，在 trial 之后加 repairing。 */
 export type RunStage =
   | 'queued'
   | 'planning'
@@ -18,6 +24,7 @@ export type RunStage =
   | 'coding'
   | 'trial'
   | 'done'
+  | 'replied'
   | 'failed'
   | 'interrupted';
 
@@ -36,6 +43,12 @@ export type RunView = {
   prompt: string;
   mode: ModeId;
   stage: RunStage;
+  /** 规划做完才知道。 */
+  kind: Kind | null;
+  /** 给用户的话：回答、反问的问题，或者边做边解释的那几句。 */
+  reply: string;
+  /** 回答后的建议，或反问的选项。点了只填进输入框。 */
+  suggestions: string[];
   /** 开始时基于哪个版本；0 表示首次生成。 */
   baseVersion: number;
   retryOf: string | null;
@@ -51,16 +64,22 @@ export type RunView = {
   retriesLeft: number;
 };
 
-/** 今天还剩多少。left 是剩余任务数，fast 表示极速模式还能不能用。 */
-export type Allowance = { left: number; fast: boolean };
+/** 今天还剩多少：能发几条消息，能做几次，极速模式还能不能用。 */
+export type Allowance = { messages: number; builds: number; fast: boolean };
+
+export type AppData = Record<string, string>;
+/** 小工具存在服务器上的数据。revision 每改一次加一，用来发现别的标签页改过。 */
+export type SavedData = { data: AppData; revision: number };
 
 export type ProjectView = {
   id: string;
   title: string;
   currentVersion: number;
   html: string | null;
+  saved: SavedData;
   runs: RunView[];
 };
+export type ProjectSummary = { id: string; title: string; currentVersion: number; openedAt: number };
 
 /** 规划和写代码两个接口共用的逐行事件。 */
 export type StreamEvent =
@@ -70,4 +89,7 @@ export type StreamEvent =
   | { t: 'delta'; text: string }
   | { t: 'html'; html: string };
 
-export type TrialResult = { ok: true } | { ok: false; error: string };
+/** 试运行没通过的几种情况。日志里只记这个，不记报错原文。 */
+export const TRIAL_FAILURES = ['runtime', 'blank', 'dead-buttons', 'stuck'] as const;
+export type TrialFailure = (typeof TRIAL_FAILURES)[number];
+export type TrialResult = { ok: true } | { ok: false; kind: TrialFailure; error: string };

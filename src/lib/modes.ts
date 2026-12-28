@@ -6,11 +6,11 @@ export const MODEL_LABEL: Record<ModelId, string> = {
   'deepseek-flash': 'DeepSeek Flash',
 };
 
-/** 界面按这个顺序从左到右显示。默认选哪个看 DEFAULT_MODE，和顺序无关。 */
-export const MODES: { id: ModeId; label: string; model: ModelId; hint: string }[] = [
-  { id: 'fast', label: '极速', model: 'deepseek-flash', hint: '' },
-  { id: 'standard', label: '标准', model: 'minimax-m3', hint: '' },
-  { id: 'deep', label: '深度思考', model: 'minimax-m4', hint: '会先思考，大约需要 5 分钟' },
+/** 界面按这个顺序从左到右显示。默认选哪个看 DEFAULT_MODE，和顺序无关。time 是做一个小工具大约多久，按实测写。 */
+export const MODES: { id: ModeId; label: string; model: ModelId; time: string }[] = [
+  { id: 'fast', label: '极速', model: 'deepseek-flash', time: '20 到 40 秒' },
+  { id: 'standard', label: '标准', model: 'minimax-m3', time: '约 1 分钟' },
+  { id: 'deep', label: '深度思考', model: 'minimax-m4', time: '2 到 5 分钟' },
 ];
 
 export const DEFAULT_MODE: ModeId = 'standard';

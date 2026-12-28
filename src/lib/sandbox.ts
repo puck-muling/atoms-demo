@@ -1,14 +1,21 @@
+import { dataBytes, readAppData } from './app-data.ts';
 import { MAX_APP_DATA, TRIAL_MS } from './limits.ts';
+import type { AppData, TrialFailure } from './types.ts';
 
 /** 隔离框允许做的事。不加 allow-same-origin，所以它读不到主页面的任何数据。 */
 export const SANDBOX = 'allow-scripts allow-forms allow-modals';
 
-export type AppData = Record<string, string>;
-
+type Problem = { kind: TrialFailure; error: string };
 export type FrameMessage =
   | { kind: 'error'; message: string }
   | { kind: 'data'; data: AppData }
-  | { kind: 'report'; problem: string | null };
+  | { kind: 'report'; problem: Problem | null };
+
+/** 隔离框只报代号，给用户看的话由主页面写，小工具塞不进自己的文字。 */
+const PROBLEMS = {
+  blank: '页面是空白的。',
+  'dead-buttons': '页面上的按钮点了都没有反应。',
+} as const;
 
 const TAG = 'shunshou';
 
@@ -41,7 +48,9 @@ function guard(tag: string, initial: AppData, quota: number, waitMs: number) {
   });
   window.addEventListener('unhandledrejection', (e) => report((e.reason && e.reason.message) || e.reason));
 
-  // 存储
+  // 存储，上限按字节算
+  const encoder = new TextEncoder();
+  const bytes = (s: string) => encoder.encode(s).length;
   const storage = (seed: AppData, onChange?: (data: AppData) => void) => {
     const map = new Map<string, string>(Object.entries(seed));
     let pending = false;
@@ -56,8 +65,8 @@ function guard(tag: string, initial: AppData, quota: number, waitMs: number) {
     const api = {
       getItem: (k: string) => map.get(String(k)) ?? null,
       setItem: (k: string, v: string) => {
-        let size = String(k).length + String(v).length;
-        map.forEach((value, key) => { if (key !== String(k)) size += key.length + value.length; });
+        let size = bytes(String(k)) + bytes(String(v));
+        map.forEach((value, key) => { if (key !== String(k)) size += bytes(key) + bytes(value); });
         if (size > quota) throw new DOMException('存储空间已满', 'QuotaExceededError');
         map.set(String(k), String(v));
         changed();
@@ -87,14 +96,14 @@ function guard(tag: string, initial: AppData, quota: number, waitMs: number) {
     if (acts.test(args[0])) bound++;
     return add.apply(this ?? window, args);
   };
-  const inspect = (): string | null => {
+  const inspect = (): 'blank' | 'dead-buttons' | null => {
     const body = document.body;
-    if (!body || (!body.innerText.trim() && !body.querySelector('canvas,svg,img,input,button'))) return '页面是空白的。';
+    if (!body || (!body.innerText.trim() && !body.querySelector('canvas,svg,img,input,button'))) return 'blank';
     const buttons = document.querySelectorAll('button,[role=button],input[type=button],input[type=submit]');
     if (!buttons.length || bound) return null;
     const handlers = ['onclick', 'onpointerdown', 'onmousedown', 'ontouchstart', 'onsubmit', 'onkeydown'] as const;
     const wired = [document, window, ...document.querySelectorAll('*')].some((el) => handlers.some((h) => (el as any)[h]));
-    return wired ? null : '页面上的按钮点了都没有反应。';
+    return wired ? null : 'dead-buttons';
   };
   window.addEventListener('load', () => later(() => send({ kind: 'report', problem: inspect() }), waitMs));
 }
@@ -117,12 +126,13 @@ export function readFrameMessage(raw: unknown): FrameMessage | null {
   if (m.tag !== TAG) return null;
   if (m.kind === 'error' && typeof m.message === 'string') return { kind: 'error', message: m.message.slice(0, 300) };
   if (m.kind === 'report') {
-    return { kind: 'report', problem: typeof m.problem === 'string' ? m.problem.slice(0, 300) : null };
+    if (m.problem === null) return { kind: 'report', problem: null };
+    if (m.problem !== 'blank' && m.problem !== 'dead-buttons') return null;
+    return { kind: 'report', problem: { kind: m.problem, error: PROBLEMS[m.problem] } };
   }
-  if (m.kind === 'data' && m.data && typeof m.data === 'object') {
-    const entries = Object.entries(m.data).filter((e): e is [string, string] => typeof e[1] === 'string');
-    if (entries.reduce((n, [k, v]) => n + k.length + v.length, 0) > MAX_APP_DATA) return null;
-    return { kind: 'data', data: Object.fromEntries(entries) };
+  if (m.kind === 'data') {
+    const data = readAppData(m.data);
+    return data && dataBytes(data) <= MAX_APP_DATA ? { kind: 'data', data } : null;
   }
   return null;
 }

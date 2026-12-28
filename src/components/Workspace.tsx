@@ -4,6 +4,8 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { splitReply } from '@/lib/app-html';
 import { get, post, RequestError, stream } from '@/lib/client';
+import { download } from '@/lib/download';
+import { KEEP_DAYS } from '@/lib/limits';
 import { DEFAULT_MODE } from '@/lib/modes';
 import type { ModeId, ProjectView, RunView, StepId, StreamEvent } from '@/lib/types';
 import { CodeView } from './CodeView';
@@ -33,10 +35,15 @@ export function Workspace({ id }: { id: string }) {
   const [chatOpen, setChatOpen] = useState(true);
   const [phone, setPhone] = useState(false);
   const [copied, setCopied] = useState(false);
-  const { live, trial, runtimeError, clearError, register, show, reload, test, settleTrial } = usePreview();
+  /** 刚做好的版本号，用来显示“做好了”。 */
+  const [fresh, setFresh] = useState<number | null>(null);
+  const preview = usePreview(`${api}/data`);
+  const { live, trial, show, test, settleTrial } = preview;
   const { allowance, refresh } = useAllowance(mode, setMode);
   const running$ = useRef(false);
   const chat = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const began = useRef(0);
 
   const putRun = useCallback((run: RunView) => {
     setProject((p) => p && {
@@ -45,13 +52,15 @@ export function Workspace({ id }: { id: string }) {
     });
   }, []);
 
-  // ---------- 一次任务：规划 → 写代码 → 试运行 ----------
+  // ---------- 一次任务：规划 → 写代码 → 试运行。回答和反问在规划后就结束 ----------
 
   const execute = useCallback(async (start: Start) => {
     if (running$.current) return;
     running$.current = true;
+    began.current = Date.now();
     setRunning(true);
     setNotice(null);
+    setFresh(null);
 
     // 模型一秒吐很多段，攒到下一帧再画。
     let buffer = null as Writing | null;
@@ -96,7 +105,10 @@ export function Workspace({ id }: { id: string }) {
       const accepted = next.runs.find((r) => r.id === start.runId)?.stage === 'done';
       settleTrial(accepted ? html : null);
       setProject(next);
-      if (accepted) setChatOpen(false);
+      if (accepted) {
+        setChatOpen(false);
+        setFresh(next.currentVersion);
+      }
     } catch (error) {
       const reason = (error as Error).message;
       settleTrial(null);
@@ -132,14 +144,14 @@ export function Workspace({ id }: { id: string }) {
         if (latest) setMode(latest.mode);
         if (next.html && next.currentVersion !== shown) {
           shown = next.currentVersion;
-          show(next.html);
+          show(next.html, next.saved);
         }
         if (latest?.stage === 'queued') void execute({ runId: latest.id, mode: latest.mode });
         // 别的窗口正在做，或刚刷新、服务端还没收到断开：隔一会儿再看。
         else if (latest && BUSY.includes(latest.stage)) timer = setTimeout(load, POLL_MS);
       } catch (error) {
         if (gone) return;
-        if (error instanceof RequestError && error.status === 404) setMissing('找不到这个项目。服务更新后项目可能清空；在别的浏览器里做的项目，这里也打不开。');
+        if (error instanceof RequestError && error.status === 404) setMissing(`找不到这个项目。它可能已经删掉，或者 ${KEEP_DAYS} 天没打开被清掉了；在别的浏览器里做的项目，这里也打不开。`);
         else setMissing((error as Error).message);
       }
     };
@@ -192,6 +204,14 @@ export function Workspace({ id }: { id: string }) {
     setDraft('');
     void execute({ runId: crypto.randomUUID(), prompt, mode });
   };
+  const write = (text?: string) => {
+    if (text !== undefined) setDraft(text);
+    setFresh(null);
+    setChatOpen(true);
+    // 等聊天显示出来再放光标，手机上它原本是藏着的。
+    requestAnimationFrame(() => input.current?.focus());
+  };
+  const save = () => { if (project?.html) download(project.title, project.html); };
 
   return (
     <div className="work" data-chat={chatOpen}>
@@ -199,7 +219,8 @@ export function Workspace({ id }: { id: string }) {
         <Logo />
         <h1>{title}</h1>
         {!!project?.currentVersion && <span className="version">版本 {project.currentVersion}</span>}
-        <p className="trial-note">试用版：服务更新后项目可能清空，想留下就复制代码</p>
+        <p className="keep-note">自动保存，{KEEP_DAYS} 天没打开的可能被清掉</p>
+        <Link className="quiet new" href="/">新建</Link>
       </header>
 
       <section className="chat" aria-label="聊天">
@@ -210,25 +231,27 @@ export function Workspace({ id }: { id: string }) {
               run={run}
               latest={run === latest}
               live={run === latest && writing
-                ? { step: writing.step, startedAt: writing.startedAt, thinking: writing.thinking, note: reply?.note ?? '', lines } satisfies Live
+                ? { step: writing.step, startedAt: writing.startedAt, began: began.current, thinking: writing.thinking, note: reply?.note ?? '', lines } satisfies Live
                 : null}
               previous={featuresBefore(run)}
               busy={busy}
               onRetry={() => execute({ runId: crypto.randomUUID(), retryOf: run.id, mode })}
+              onPick={write}
             />
           ))}
         </div>
         <Composer
+          inputRef={input}
           value={draft}
           onChange={setDraft}
           mode={mode}
           onMode={setMode}
           onSubmit={submit}
           busy={busy}
-          label="想改哪里"
-          placeholder={project?.currentVersion ? '想改哪里？比如：把按钮改成红色' : busy ? '做好以后，在这里接着提要求' : '换个说法再试一次'}
+          label="说一句"
+          placeholder={project?.currentVersion ? '想改哪里？也可以直接问' : busy ? '做好以后，在这里接着说' : '想做什么？也可以接着聊'}
           action="发送"
-          busyAction={elsewhere ? '正在另一处生成' : '正在做…'}
+          busyAction={elsewhere ? '正在另一处生成' : '正在处理…'}
           notice={notice}
           allowance={allowance}
           rows={2}
@@ -245,7 +268,8 @@ export function Workspace({ id }: { id: string }) {
           {tab === 'preview' && live && (
             <div className="tools">
               <button type="button" className="quiet phone-toggle" aria-pressed={phone} onClick={() => setPhone(!phone)}>手机宽度</button>
-              <button type="button" className="quiet" onClick={reload} disabled={!!trial}>重新加载</button>
+              <button type="button" className="quiet" onClick={preview.reload} disabled={!!trial}>重新加载</button>
+              <button type="button" className="quiet" onClick={save}>下载</button>
             </div>
           )}
           {tab === 'code' && code && !running && (
@@ -260,15 +284,28 @@ export function Workspace({ id }: { id: string }) {
               live={live}
               trial={trial}
               phone={phone}
-              error={runtimeError}
-              onDismiss={clearError}
-              register={register}
-              emptyText={busy ? '做好后会自动显示在这里。' : '还没有能用的版本。'}
-            />
+              error={preview.runtimeError}
+              onDismiss={preview.clearError}
+              dataState={preview.dataState}
+              onDismissData={preview.clearDataState}
+              register={preview.register}
+              loaded={preview.loaded}
+              emptyText={busy && latest?.kind === 'build' ? '做好后会自动显示在这里。' : '还没有小工具，说一句想做什么就开始。'}
+            >
+              {fresh !== null && fresh === project?.currentVersion && (
+                <div className="strip ready" role="status">
+                  <p><b>做好了</b>版本 {fresh}，可以直接用，记的数据会自动保存。</p>
+                  <button type="button" className="button" onClick={save}>下载</button>
+                  <button type="button" className="quiet revise" onClick={() => write()}>接着改</button>
+                </div>
+              )}
+            </Preview>
           </div>
           {/* 预览一直留在下面运行，代码盖在上面，切换时小工具不会重新加载。 */}
           {tab === 'code' && <div className="pane over"><CodeView code={code} writing={running && writing?.step === 'code'} /></div>}
         </div>
+        {/* 只在手机上显示。 */}
+        {live && <button type="button" className="button revise-bar" onClick={() => write()}>接着改</button>}
       </section>
     </div>
   );

@@ -1,6 +1,6 @@
 import type { RunStage } from '../lib/types.ts';
 
-const BUSY: RunStage[] = ['queued', 'planning', 'planned', 'coding', 'trial'];
+export const BUSY: RunStage[] = ['queued', 'planning', 'planned', 'coding', 'trial'];
 /** 多久没有动静就认定页面已经关掉，让出名额。写代码时每段输出都会刷新时间。 */
 const STALE_MS: Partial<Record<RunStage, number>> = {
   queued: 30_000, planning: 45_000, planned: 20_000, coding: 45_000, trial: 20_000,

@@ -4,8 +4,8 @@ node_modules
 .claude
 .env*
 keys.env
-data
-tests
+/data
+/tests
 *.tsbuildinfo
 next-env.d.ts
 .DS_Store

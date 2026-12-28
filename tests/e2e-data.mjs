@@ -1,0 +1,220 @@
+// 只走接口：数据保存、两个页面抢着存、重启、升级、特别大的请求、重复上报、日志。
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, existsSync, readdirSync } from 'node:fs';
+import { request } from 'node:http';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { checker, startApp, startMock, tempData } from './server.mjs';
+import { uuid, Visitor as Base } from './visitor.mjs';
+
+const dir = tempData();
+const mock = startMock(4396);
+const env = { DATA_DIR: dir, TRUST_PROXY: '1', LIMIT_PER_IP: '1000', LIMIT_PER_VISITOR: '1000', LIMIT_SITE: '1000', LIMIT_MSG_PER_VISITOR: '1000', LIMIT_MSG_PER_IP: '1000' };
+let app = await startApp(4315, mock.url, env);
+const { check, finish } = checker();
+class Visitor extends Base { constructor(ip = '10.0.0.1') { super(() => app.base, ip); } }
+const restart = async (how = 'stop', next = env) => { await app[how](); app = await startApp(4315, mock.url, next); };
+const KB = 1024;
+
+const a = new Visitor();
+let id;
+await check('数据：记一笔，正常重启和突然断电后都还在，别人读不到', async () => {
+  id = (await a.make()).id;
+  assert.deepEqual((await a.project(id)).saved, { data: {}, revision: 0 });
+  assert.deepEqual((await a.save(id, { 账本: '午饭 25 元' }, 0)).body, { revision: 1 });
+  for (const how of ['stop', 'kill']) {
+    await restart(how);
+    const again = await a.project(id);
+    assert.deepEqual(again.saved, { data: { 账本: '午饭 25 元' }, revision: 1 }, how);
+    assert.deepEqual([again.currentVersion, again.runs.length, again.title], [1, 1, '计数器'], how);
+    assert.match(again.html, /<\/html>/);
+  }
+  assert.equal((await new Visitor().call(`/api/projects/${id}/data`)).status, 404);
+});
+
+await check('两个标签页：旧的盖不掉新的，还回最新的那份；同一页面后发先到也不会倒退', async () => {
+  assert.equal((await a.save(id, { 账本: '甲改过' }, 1, 1, 'tab-aaaaaaaa')).status, 200);
+  const old = await a.save(id, { 账本: '乙是旧的' }, 1, 1, 'tab-bbbbbbbb');
+  assert.equal(old.status, 409);
+  assert.deepEqual(old.body, { data: { 账本: '甲改过' }, revision: 2 });
+  assert.equal((await a.save(id, { 账本: '乙接着改' }, 2, 2, 'tab-bbbbbbbb')).status, 200);
+  assert.equal((await a.save(id, { 账本: '乙第 4 次' }, 3, 4, 'tab-bbbbbbbb')).status, 200);
+  assert.equal((await a.save(id, { 账本: '乙第 3 次，晚到' }, 3, 3, 'tab-bbbbbbbb')).status, 200);
+  assert.equal((await a.project(id)).saved.data.账本, '乙第 4 次');
+  const same = await Promise.all(Array.from({ length: 8 }, (_, i) => a.save(id, { 账本: `抢 ${i}` }, 4, 1, `tab-race-${i}aaaa`)));
+  assert.deepEqual(same.map((r) => r.status).sort(), [200, ...Array(7).fill(409)]);
+});
+
+await check('上限 200 KB 按字节算：汉字算 3 个；格式不对的不收', async () => {
+  const { revision } = (await a.project(id)).saved;
+  const save = (data) => a.save(id, data, revision, 1, uuid());
+  assert.equal((await save({ k: '字'.repeat(Math.floor((200 * KB - 1) / 3) + 1) })).status, 413);
+  assert.equal((await save({ k: '字'.repeat(Math.floor((200 * KB - 1) / 3)) })).status, 200);
+  for (const data of [null, [], '文字', { n: 1 }, { n: null }]) assert.equal((await save(data)).status, 400, JSON.stringify(data));
+  assert.equal((await a.call(`/api/projects/${id}/data`, { data: {}, revision: '1', seq: 1, writer: 'tab-aaaaaaaa' }, {}, 'PUT')).status, 400);
+  assert.equal((await a.call(`/api/projects/${id}/data`, { data: {} }, { origin: 'https://evil.example' }, 'PUT')).status, 403);
+  assert.equal((await a.call(`/api/projects/${id}`, null, { origin: 'https://evil.example' }, 'DELETE')).status, 403);
+});
+
+/** 不写大小、一直发，看发出去多少才被断开。 */
+const flood = (path, method, totalMb, headers = {}) => new Promise((resolve) => {
+  const req = request(app.base + path, { method, headers: { 'content-type': 'application/json', cookie: a.cookie, 'x-real-ip': a.ip, ...headers } });
+  let sent = 0;
+  let status = 0;
+  const done = () => resolve({ status, sentMb: sent / KB / KB });
+  req.on('response', (res) => { status = res.statusCode; res.resume(); res.on('end', () => { req.destroy(); done(); }); });
+  req.on('error', done);
+  const piece = Buffer.alloc(256 * KB, 32);
+  const push = () => {
+    while (!req.destroyed && sent < totalMb * KB * KB) { sent += piece.length; if (!req.write(piece)) return req.once('drain', push); }
+    if (!req.destroyed) req.end();
+  };
+  push();
+});
+const memory = () => Number(execFileSync('ps', ['-o', 'rss=', '-p', String(app.pid)])) / KB;
+
+await check('特别大的请求：30 MB 边收边断，内存不跟着涨', async () => {
+  await a.me();
+  const before = memory();
+  let peak = before;
+  const timer = setInterval(() => { peak = Math.max(peak, memory()); }, 50);
+  const tries = [];
+  for (let i = 0; i < 5; i++) {
+    tries.push(await flood('/api/projects', 'POST', 30));
+    tries.push(await flood(`/api/projects/${id}/data`, 'PUT', 30));
+    tries.push(await flood('/api/projects', 'POST', 30, { 'content-length': '20' }).catch(() => ({ status: 0, sentMb: 0 })));
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  clearInterval(timer);
+  console.log(`  内存 ${before.toFixed(0)} MB，最高 ${peak.toFixed(0)} MB；每次发出`, tries.slice(0, 3).map((t) => `${t.sentMb.toFixed(1)} MB → ${t.status}`).join('，'));
+  for (const [i, t] of tries.entries()) if (i % 3 < 2) assert.ok((t.status === 413 || t.status === 0) && t.sentMb < 30, JSON.stringify(t));
+  assert.ok(peak - before < 60, `涨了 ${(peak - before).toFixed(0)} MB`);
+  const padded = (path, method, size) => fetch(app.base + path, {
+    method, headers: { 'content-type': 'application/json', cookie: a.cookie, 'x-real-ip': a.ip }, body: JSON.stringify({ prompt: ' ', pad: 'x'.repeat(size) }),
+  }).then((r) => r.status);
+  assert.equal(await padded('/api/projects', 'POST', 60 * KB), 400);
+  assert.equal(await padded('/api/projects', 'POST', 65 * KB), 413);
+  assert.equal(await padded(`/api/projects/${id}/data`, 'PUT', 1000 * KB), 400);
+  assert.equal(await padded(`/api/projects/${id}/data`, 'PUT', 1025 * KB), 413);
+});
+
+await check('试运行：重复上报、报相反的结果都不改；格式不对的不收', async () => {
+  const start = async (scene) => {
+    const opened = await a.open(scene);
+    const path = `/api/projects/${opened.body.id}`;
+    const runId = (await a.project(opened.body.id)).runs[0].id;
+    await a.call(`${path}/plan`, { runId, mode: 'standard' });
+    await a.call(`${path}/code`, { runId });
+    const end = (async (body) => {
+      const r = await a.call(`${path}/trial`, { runId, ...body });
+      return [r.status, r.body.runs?.[0].stage, r.body.currentVersion];
+    });
+    return { path, runId, end };
+  };
+  const good = await start('正常');
+  for (const body of [{}, { ok: 'true' }, { ok: 1 }, { ok: false }, { ok: false, kind: '随便' }]) assert.equal((await good.end(body))[0], 400, JSON.stringify(body));
+  const many = await Promise.all(Array.from({ length: 8 }, () => good.end({ ok: true })));
+  many.forEach((r) => assert.deepEqual(r, [200, 'done', 1]));
+  assert.deepEqual(await good.end({ ok: false, kind: 'runtime', error: 'x' }), [200, 'done', 1]);
+  const poor = await start('正常');
+  const marker = '隐私标记 someone@example.com /Users/someone/secret';
+  assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'failed', 0]);
+  assert.deepEqual(await poor.end({ ok: true }), [200, 'failed', 0]);
+  const logs = app.output.join('');
+  assert.ok(logs.includes('试运行：runtime') && !logs.includes('隐私标记') && !logs.includes('someone'));
+});
+
+await check('没做成的候选代码不留', async () => {
+  await a.make('截断');
+  const db = new DatabaseSync(join(dir, 'app.db'), { readOnly: true });
+  assert.equal(db.prepare('SELECT count(*) AS n FROM runs WHERE candidate IS NOT NULL').get().n, 0);
+  db.close();
+});
+
+await check('重启：没做完的标成中断，重试接着做，制作次数不重复扣', async () => {
+  const v = new Visitor('10.0.7.1');
+  const opened = await v.open('慢');
+  const path = `/api/projects/${opened.body.id}`;
+  const runId = (await v.project(opened.body.id)).runs[0].id;
+  await v.call(`${path}/plan`, { runId, mode: 'standard' });
+  const cut = v.call(`${path}/code`, { runId }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 1500));
+  const before = await v.me();
+  await restart('kill');
+  await cut;
+  const [run] = (await v.project(opened.body.id)).runs;
+  assert.deepEqual([run.stage, run.error], ['interrupted', '服务重启了，这次没有做完，可以重试。']);
+  assert.equal((await v.finish(opened.body.id, { retryOf: runId })).last.stage, 'done');
+  assert.deepEqual(await v.me(), before);
+});
+
+await check('项目：列表按最近打开排，能删，最多 30 个；先清只聊过天的，做出过东西的不替用户删', async () => {
+  const v = new Visitor('10.0.8.1');
+  const chat = await v.make('闲聊');
+  const first = await v.make();
+  for (let i = 0; i < 28; i++) await v.open('闲聊').then((r) => v.finish(r.body.id));
+  await v.project(first.id);
+  let list = (await v.call('/api/projects')).body;
+  assert.deepEqual([list.length, list[0].id, list[0].title], [30, first.id, '计数器']);
+  await v.make('闲聊');
+  list = (await v.call('/api/projects')).body;
+  assert.equal(list.length, 30);
+  assert.ok(!list.some((p) => p.id === chat.id) && list.some((p) => p.id === first.id));
+  assert.equal((await v.call(`/api/projects/${first.id}`, null, {}, 'DELETE')).status, 204);
+  assert.equal((await v.call(`/api/projects/${first.id}`)).status, 404);
+  for (let i = 0; i < 30; i++) assert.equal((await v.make()).last.stage, 'done');
+  const full = await v.open('正常');
+  assert.equal(full.status, 409);
+  assert.match(full.body.error, /每人最多存 30 个项目，先在首页删掉一个/);
+});
+
+await check('清理：30 天没打开的清掉，小工具数据一起清，别的不动', async () => {
+  const db = new DatabaseSync(join(dir, 'app.db'));
+  db.prepare('UPDATE projects SET opened_at = ? WHERE id = ?').run(Date.now() - 31 * 86_400_000, id);
+  const kept = db.prepare('SELECT count(*) AS n FROM projects').get().n;
+  await a.make('闲聊');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM projects').get().n, kept);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM app_data WHERE project_id = ?').get(id).n, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM versions WHERE project_id = ?').get(id).n, 0);
+  db.close();
+  assert.equal((await a.call(`/api/projects/${id}`)).status, 404);
+});
+
+// ---------- 从第一版升级。V1_USAGE 指向第一版真实写出的 usage.db 时用它，否则按第一版的建表语句造一份 ----------
+
+const old = tempData();
+const day = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const counts = (file) => {
+  const db = new DatabaseSync(file, { readOnly: true });
+  const rows = db.prepare('SELECT day, scope, key, count FROM usage_daily ORDER BY scope, key').all().map((r) => ({ ...r }));
+  const version = db.prepare('PRAGMA user_version').get().user_version;
+  db.close();
+  return { rows, version };
+};
+// 最近的记录可能还在 -wal 里，三个文件要一起拿。
+if (process.env.V1_USAGE) ['', '-wal', '-shm'].forEach((x) => existsSync(process.env.V1_USAGE + x) && copyFileSync(process.env.V1_USAGE + x, join(old, `usage.db${x}`)));
+else {
+  const db = new DatabaseSync(join(old, 'usage.db'));
+  db.exec(`CREATE TABLE usage_daily (day TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, scope, key));
+    CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  db.prepare("INSERT INTO meta VALUES ('salt', 'abc')").run();
+  db.prepare("INSERT INTO usage_daily VALUES (?, 'site', 'all', 37), (?, 'deepseek', 'all', 4)").run(day, day);
+  db.close();
+}
+const before = counts(join(old, 'usage.db'));
+
+await check('升级：第一版的次数一条不变，自动备份一份，备份能直接用', async () => {
+  const site = before.rows.find((r) => r.day === day && r.scope === 'site').count;
+  await restart('stop', { DATA_DIR: old, TRUST_PROXY: '1', LIMIT_SITE: String(site + 1), LIMIT_PER_IP: '1000', LIMIT_PER_VISITOR: '1000' });
+  const after = counts(join(old, 'usage.db'));
+  assert.deepEqual(after.rows, before.rows);
+  assert.deepEqual([before.version, after.version], [0, 1]);
+  assert.deepEqual(counts(join(old, 'usage.db.v0.bak')), before);
+  assert.equal((await new Visitor('10.0.9.1').me()).builds, 1, '全站已用次数接着算');
+  console.log(`  全站已用 ${site} 次，升级后仍是 ${site} 次；目录里有`, readdirSync(old).filter((f) => !/-(wal|shm)$/.test(f)).join('、'));
+});
+
+await app.stop();
+mock.stop();
+finish();

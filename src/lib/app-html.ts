@@ -17,7 +17,8 @@ function cleanNote(raw: string): string {
     .replace(/<think>[\s\S]*?(<\/think>|$)/gi, '')
     .replace(/<\/?app_html>?/gi, '')
     .replace(/```[a-z]*/gi, '')
-    .replace(/<[a-z_!/]*$/i, '')
+    // 边写边显示时，网页开头可能只到了一半。
+    .replace(/<(?:!doctype[^>]*|[a-z_!/]*)$/i, '')
     .trim()
     .slice(0, 400);
 }

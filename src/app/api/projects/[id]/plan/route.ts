@@ -1,5 +1,6 @@
 import { DEFAULT_MODE, isMode } from '@/lib/modes';
-import { HttpError, runPlan } from '@/server/harness';
+import { HttpError } from '@/server/errors';
+import { runPlan } from '@/server/harness';
 import { handle, readJson, streamEvents } from '@/server/http';
 
 type Ctx = { params: Promise<{ id: string }> };

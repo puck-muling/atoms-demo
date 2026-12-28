@@ -3,7 +3,7 @@ name: shunshou
 
 services:
   app:
-    image: shunshou:${APP_VERSION:?先设置 APP_VERSION，例如 v1}
+    image: shunshou:${APP_VERSION:?先设置 APP_VERSION，例如 v2}
     build: .
     restart: unless-stopped
     # 密钥只从这个文件进来，文件由使用者自己填，不进仓库也不进镜像。

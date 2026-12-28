@@ -1,13 +1,22 @@
 // 用假模型走一遍真实界面：成功、失败、换备用、隔离、刷新。先 npm run build。
+// VIEW=phone 时用手机宽度走同一遍。第一个参数只跑名字里带这几个字的。
 import assert from 'node:assert/strict';
-import { edit, launch, liveFrame, pickMode, settle, startFromHome, text } from './browser.mjs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { edit, launch, liveFrame, PHONE, pickMode, see, settle, startFromHome, text } from './browser.mjs';
 import { startApp, startMock, tempData } from './server.mjs';
 
 // 这里所有场景同时跑、又都来自同一个地址，先把次数上限放大。上限本身在 e2e-limits.mjs 里测。
-const loose = Object.fromEntries(['LIMIT_PER_IP', 'LIMIT_SITE', 'LIMIT_DEEPSEEK', 'PARALLEL_SITE'].map((k) => [k, '1000']));
-const mock = startMock(4399);
+const loose = Object.fromEntries(['LIMIT_PER_IP', 'LIMIT_SITE', 'LIMIT_DEEPSEEK', 'PARALLEL_SITE', 'LIMIT_MSG_PER_IP', 'LIMIT_MSG_SITE'].map((k) => [k, '1000']));
+const mock = startMock(PHONE ? 4394 : 4399);
 const { calls } = mock;
-const app = await startApp(4311, mock.url, { DATA_DIR: tempData(), ...loose });
+const shot = (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${PHONE ? '手机' : '电脑'}-${name}.png` });
+const [app, tight] = await Promise.all([
+  startApp(PHONE ? 4317 : 4311, mock.url, { DATA_DIR: tempData(), ...loose }),
+  // 每人只能做 1 次，用来看次数用完后的样子。
+  startApp(PHONE ? 4318 : 4312, mock.url, { DATA_DIR: tempData(), LIMIT_PER_VISITOR: '1' }),
+]);
 const { base } = app;
 
 const { browser, stop } = await launch();
@@ -18,8 +27,17 @@ const log = (state, name, ms, why = '') => {
   results.push(state);
   console.log(state, name, `${(ms / 1000).toFixed(1)}s`, why);
 };
+// 同时最多跑 6 个场景。全部一起开会把电脑占满，试运行就会因为太慢被误判成卡死。
+const waiting = [];
+let free = 6;
+const slot = () => new Promise((go) => { if (free > 0) { free--; go(); } else waiting.push(go); });
+const release = () => { const next = waiting.shift(); if (next) next(); else free++; };
 async function scene(name, work) {
   if (only && !name.includes(only)) return;
+  await slot();
+  try { await play(name, work); } finally { release(); }
+}
+async function play(name, work) {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
   const errors = [];
@@ -35,8 +53,8 @@ async function scene(name, work) {
   await within(context.close(), 3000, '').catch(() => {});
 }
 const checkModes = async (page) => {
-  assert.deepEqual(await text(page, '.modes label'), ['极速', '标准', '深度思考']);
-  assert.equal(await page.$eval('.modes input:checked', (i) => i.parentElement.innerText.trim()), '标准', '默认仍是标准');
+  assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.textContent)), ['极速', '标准', '深度思考']);
+  assert.equal(await page.$eval('.modes input:checked', (i) => i.parentElement.textContent), '标准', '默认仍是标准');
 };
 const make = (s) => `做一个计数器 场景:${s}`;
 /** 先做好一个能用的版本并点两下，再用某个场景改坏它，确认旧版本和数据都没动。 */
@@ -49,7 +67,8 @@ async function breakIt(page, s, reason, timeout) {
   const card = await settle(page, 2, timeout);
   assert.match(card, reason);
   assert.match(card, /右边还是版本 1/);
-  if (s === '死循环') await new Promise((r) => setTimeout(r, 1500));
+  // 遮在上面的提示刚撤掉，等画面更新后再点，人也不会比这更快。
+  await new Promise((r) => setTimeout(r, s === '死循环' ? 1500 : 300));
   frame = await liveFrame(page);
   assert.equal(await frame.$eval('#n', (e) => e.textContent), '2');
   await frame.click('#add');
@@ -58,20 +77,24 @@ async function breakIt(page, s, reason, timeout) {
 }
 
 await Promise.all([
+  // 最慢的先开始。
+  scene('失败不覆盖：两个模型都没回应', (page) => breakIt(page, '没回应', /15 秒没有开始输出/, 45_000)),
   scene('首页：点示例填入，空内容不能提交', async (page) => {
     await page.goto(base, { waitUntil: 'networkidle0' });
     const disabled = () => page.$eval('.composer button[type=submit]', (b) => b.disabled);
     assert.equal(await disabled(), true);
     await page.type('.composer textarea', '   ');
     assert.equal(await disabled(), true);
-    const cards = await page.$$('.examples button');
+    assert.equal(await page.$('.home .tape'), null, '输入框左边不再有黄色图案');
+    await shot(page, '首页');
+    const cards = await page.$$('.example');
     assert.equal(cards.length, 3);
     await cards[1].click();
     assert.match(await page.$eval('.composer textarea', (t) => t.value), /番茄钟/);
     assert.equal(await disabled(), false);
     await checkModes(page);
     await pickMode(page, '深度思考');
-    assert.match((await text(page, '.composer-note'))[0], /MiniMax M4.*会先思考，大约需要 5 分钟/);
+    assert.match((await text(page, '.composer-note'))[0], /MiniMax M4.*2 到 5 分钟/);
   }),
 
   scene('主流程：清单、代码、预览、数据跟到新版本', async (page) => {
@@ -81,14 +104,18 @@ await Promise.all([
     assert.match(card, /MiniMax M3/);
     assert.match(card, /刷新后数字还在/);
     assert.match(card, /多人同步/);
-    assert.match(card, /版本 1，可以试用了/);
+    assert.match(card, /做好了，版本 1，用了 [\d.]+ 秒/);
+    assert.match((await text(page, '.ready'))[0], /做好了[\s\S]*下载/);
+    await shot(page, '做好了');
     assert.equal(await page.$('.code'), null, '写完应自动切到预览');
     await checkModes(page);
     let frame = await liveFrame(page);
     await frame.click('#add'); await frame.click('#add');
-    await page.evaluate(() => [...document.querySelectorAll('.tools button')].find((b) => b.innerText === '手机宽度').click());
-    assert.equal(await page.$eval('iframe[data-role=live]', (f) => f.clientWidth), 390);
-    assert.equal(await frame.$eval('#n', (e) => e.textContent), '2', '切宽度不该重新加载');
+    if (!PHONE) {
+      await page.evaluate(() => [...document.querySelectorAll('.tools button')].find((b) => b.innerText === '手机宽度').click());
+      assert.equal(await page.$eval('iframe[data-role=live]', (f) => f.clientWidth), 390);
+      assert.equal(await frame.$eval('#n', (e) => e.textContent), '2', '切宽度不该重新加载');
+    }
     await page.evaluate(() => [...document.querySelectorAll('.tools button')].find((b) => b.innerText === '重新加载').click());
     await new Promise((r) => setTimeout(r, 500));
     assert.equal(await (await liveFrame(page)).$eval('#n', (e) => e.textContent), '2', '重新加载后数据还在');
@@ -99,14 +126,20 @@ await Promise.all([
     await page.reload({ waitUntil: 'networkidle0' });
     assert.deepEqual(await text(page, '.version'), ['版本 2']);
     assert.equal((await page.$$('.run')).length, 2);
+    assert.equal(await (await liveFrame(page)).$eval('#n', (e) => e.textContent), '2', '刷新整个网页后数据还在');
   }),
 
   scene('失败不覆盖：代码截断', (page) => breakIt(page, '截断', /没有写完/)),
   scene('失败不覆盖：网页报错', (page) => breakIt(page, '报错', /missingFunction/)),
   scene('失败不覆盖：按钮没绑事件', (page) => breakIt(page, '没绑事件', /没有反应/)),
+  scene('失败不覆盖：抢先谎报没问题，1.5 秒后报错', (page) => breakIt(page, '谎报', /sneakyFunction/)),
+  scene('失败不覆盖：试运行时写的数据不算数', async (page) => {
+    await breakIt(page, '乱写数据', /brokenFunction/);
+    await page.reload({ waitUntil: 'networkidle0' });
+    assert.equal(await (await liveFrame(page)).$eval('#n', (e) => e.textContent), '3');
+  }),
   scene('失败不覆盖：引用外网', (page) => breakIt(page, '外链', /外部网址/)),
   scene('失败不覆盖：两个模型都断流', (page) => breakIt(page, '断流', /两个模型都没成功.*中途断开/)),
-  scene('失败不覆盖：两个模型都没回应', (page) => breakIt(page, '没回应', /15 秒没有开始输出/, 45_000)),
   scene('死循环：试运行时卡死，主页面还能用', async (page) => {
     await breakIt(page, '死循环', /没有反应|卡死/, 40_000);
   }),
@@ -125,7 +158,7 @@ await Promise.all([
     await startFromHome(page, base, make('限流'));
     const card = await settle(page, 1);
     assert.match(card, /MiniMax M3 没做成（请求太多，被限流），已换 DeepSeek Flash/);
-    assert.match(card, /可以试用了/);
+    assert.match(card, /做好了，版本 1/);
   }),
   scene('换备用：余额不足也能认出来', async (page) => {
     await startFromHome(page, base, make('余额'));
@@ -180,12 +213,181 @@ await Promise.all([
   scene('访客：换一个浏览器打不开别人的项目', async (page) => {
     await startFromHome(page, base, make('正常'));
     await settle(page, 1);
+    await see(page, '聊天');
     assert.match((await text(page, '.composer-note'))[0], /今天还能做 19 次/);
     assert.equal(await page.evaluate(() => document.cookie), '', '网页脚本读不到编号');
     const other = await (await browser.createBrowserContext()).newPage();
     await other.goto(page.url(), { waitUntil: 'networkidle0' });
     assert.match(await other.evaluate(() => document.body.innerText), /找不到这个项目/);
     assert.equal(await other.$('iframe'), null);
+  }),
+  scene('闲聊：首页讲笑话，只回答，不出版本；建议只填进输入框', async (page) => {
+    await startFromHome(page, base, '讲个笑话 场景:闲聊');
+    const card = await settle(page, 1);
+    assert.match(card, /小明问：<b>为什么<\/b>？\n因为所以。/, '当普通文字显示');
+    assert.equal(await page.$('.steps'), null);
+    assert.equal(await page.$('iframe'), null);
+    assert.deepEqual(await text(page, '.version'), []);
+    await see(page, '预览');
+    assert.match((await text(page, '.empty'))[0], /还没有小工具，说一句想做什么就开始/);
+    await see(page, '聊天');
+    await shot(page, '回答');
+    await page.click('.picks button');
+    assert.equal(await page.$eval('.composer textarea', (t) => t.value), '做个讲笑话的小工具');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!calls.some((c) => c.user.includes('做个讲笑话的小工具')), '点建议不会自己发出去');
+    await page.$eval('.composer textarea', (t) => t.select());
+    await edit(page, '再讲一个 场景:闲聊');
+    await settle(page, 2);
+    const again = calls.find((c) => c.user.endsWith('再讲一个 场景:闲聊'));
+    assert.match(again.user, /【最近的对话】\n用户：讲个笑话 场景:闲聊\n你：小明问/, '带上了上一条的回答');
+    await page.reload({ waitUntil: 'networkidle0' });
+    assert.equal((await page.$$('.reply')).length, 2);
+    await edit(page, '做一个计数器 场景:正常');
+    assert.match(await settle(page, 3), /做好了，版本 1/);
+  }),
+  scene('反问：给选项，回答后带着原话去做；连着问会换备用', async (page) => {
+    await startFromHome(page, base, '我想记账 场景:反问');
+    assert.match(await settle(page, 1), /主要记哪一类？[\s\S]*日常开支[\s\S]*生意进出/);
+    await shot(page, '反问');
+    await page.reload({ waitUntil: 'networkidle0' });
+    await page.click('.picks button');
+    assert.equal(await page.$eval('.composer textarea', (t) => t.value), '日常开支');
+    await edit(page, ' 场景:连问');
+    const card = await settle(page, 2);
+    assert.match(card, /MiniMax M3 没做成（刚问过又接着问），已换 DeepSeek Flash/);
+    assert.match(card, /做好了，版本 1/);
+    const mine = calls.filter((c) => c.scene === '连问');
+    for (const call of mine) assert.match(call.user, /【最初的要求】\n我想记账 场景:反问[\s\S]*主要记哪一类？[\s\S]*日常开支 场景:连问/);
+    assert.deepEqual(mine.map((c) => [c.planning, c.model]), [[true, 'MiniMax-M3'], [true, 'deepseek-flash'], [false, 'MiniMax-M3']]);
+  }),
+  scene('判断：缺种类换备用；又问又做，先答再做；做好后提问不改版本', async (page) => {
+    await startFromHome(page, base, make('缺种类'));
+    assert.match(await settle(page, 1), /没有说明要回答还是要做），已换 DeepSeek Flash[\s\S]*做好了，版本 1/);
+    await edit(page, '能改颜色吗，顺便改一下 场景:边答边做');
+    assert.match(await settle(page, 2), /先回答你：可以。[\s\S]*做好了，版本 2/);
+    const frame = await liveFrame(page);
+    await frame.click('#add');
+    await edit(page, '数据存在哪 场景:闲聊');
+    await settle(page, 3);
+    assert.match(calls.find((c) => c.user.endsWith('数据存在哪 场景:闲聊')).user, /【当前代码】/);
+    assert.deepEqual(await text(page, '.version'), ['版本 2']);
+    assert.equal(await (await liveFrame(page)).$eval('#n', (e) => e.textContent), '1', '提问不动右边');
+  }),
+  scene('下载：一个文件，双击能用，数据能存，没有隔离代码', async (page) => {
+    await startFromHome(page, base, make('正常'));
+    await settle(page, 1);
+    const dir = mkdtempSync(join(process.env.PROFILE_ROOT || tmpdir(), 'shunshou-download-'));
+    const session = await page.createCDPSession();
+    await session.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir, browserContextId: page.browserContext().id });
+    await page.evaluate(() => [...document.querySelectorAll('.ready button')].find((b) => b.innerText === '下载').click());
+    for (let i = 0; i < 50 && !readdirSync(dir).includes('计数器.html'); i++) await new Promise((r) => setTimeout(r, 100));
+    const file = join(dir, '计数器.html');
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /shunshou|Content-Security-Policy/);
+    const alone = await page.browserContext().newPage();
+    await alone.goto(`file://${file}`);
+    await alone.click('#add'); await alone.click('#add');
+    await alone.reload();
+    assert.equal(await alone.$eval('#n', (e) => e.textContent), '2');
+    assert.ok((await text(page, '.tools button')).includes('下载'));
+  }),
+  scene('两个标签页：旧的盖不掉新的，切回来自动换成最新的', async (page, context) => {
+    // 真实的切换由下面自己发，免得无头浏览器自己切来切去。
+    const steady = () => {
+      Object.defineProperty(document, 'visibilityState', { get: () => window.__hidden ? 'hidden' : 'visible' });
+      document.addEventListener('visibilitychange', (e) => { if (e.isTrusted) e.stopImmediatePropagation(); }, true);
+    };
+    const show = (p, hidden) => p.evaluate((h) => { window.__hidden = h; document.dispatchEvent(new Event('visibilitychange')); }, hidden);
+    await page.evaluateOnNewDocument(steady);
+    await startFromHome(page, base, make('正常'));
+    await settle(page, 1);
+    const other = await context.newPage();
+    await other.evaluateOnNewDocument(steady);
+    await other.goto(page.url(), { waitUntil: 'networkidle0' });
+    const count = async (p) => (await liveFrame(p)).$eval('#n', (e) => e.textContent);
+    const pause = () => new Promise((r) => setTimeout(r, 700));
+    const click = async (p) => { await (await liveFrame(p)).$eval('#add', (b) => b.click()); await pause(); };
+    await click(page); await click(page);
+    // 两个窗口并排都看得见，乙这一下是拿着旧数据改的。
+    await click(other);
+    assert.match((await text(other, '.data-state'))[0], /别的标签页里改过/);
+    assert.equal(await count(other), '2', '乙换成了甲的数据');
+    await click(other);
+    assert.equal(await count(other), '3');
+    await show(page, false);
+    await pause();
+    assert.equal(await count(page), '3', '切回甲时换成最新的');
+    assert.deepEqual(await text(page, '.data-state'), [], '没有丢东西就不提示');
+    // 甲藏在后面时乙接着改，甲这时候自己写数据也不会盖掉乙的。
+    await show(page, true);
+    await click(other);
+    await click(page);
+    assert.equal(await page.evaluate(async () => (await (await fetch(`/api${location.pathname.replace('/p/', '/projects/')}/data`)).json()).data.n), '4');
+    await show(page, false);
+    await pause();
+    assert.equal(await count(page), '4');
+  }),
+  scene('次数：制作用完后按钮写明，还能聊天，写着恢复时间', async (page) => {
+    await startFromHome(page, tight.base, make('正常'));
+    await settle(page, 1);
+    await see(page, '聊天');
+    await page.waitForFunction(() => document.querySelector('.composer button[type=submit]').textContent === '今天的制作次数用完了，还能聊天');
+    assert.match((await text(page, '.composer-note'))[0], /制作次数明天 0 点（北京时间）恢复。今天还能发 59 条消息/);
+    await shot(page, '制作次数用完');
+    await edit(page, '讲个笑话 场景:闲聊');
+    assert.match(await settle(page, 2), /小明问/);
+    await edit(page, '改一下 场景:正常');
+    const card = await settle(page, 3);
+    assert.match(card, /你今天的 1 次制作用完了/);
+    assert.doesNotMatch(card, /重试/);
+    assert.deepEqual(await text(page, '.version'), ['版本 1']);
+  }),
+  scene('首页：用这个做一点就开始，做过的项目能打开、能删，顶部能新建', async (page) => {
+    await page.goto(base, { waitUntil: 'networkidle0' });
+    await page.click('.use');
+    await page.waitForFunction(() => location.pathname.startsWith('/p/'), { timeout: 15_000 });
+    await settle(page, 1);
+    await page.click('.new');
+    await page.waitForSelector('.mine li');
+    assert.match((await text(page, '.mine li'))[0], /计数器[\s\S]*版本 1/);
+    await shot(page, '首页有项目');
+    await page.click('.mine a');
+    await page.waitForFunction(() => location.pathname.startsWith('/p/'));
+    assert.equal(await (await liveFrame(page)).$eval('h1', (e) => e.textContent), '计数器');
+    await page.goto(base, { waitUntil: 'networkidle0' });
+    page.on('dialog', (d) => d.accept());
+    await page.click('.mine button');
+    await page.waitForFunction(() => !document.querySelector('.mine li'));
+  }),
+  scene('版面：不横向溢出；手机上预览下面有“接着改”', async (page) => {
+    const wide = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    await page.goto(base, { waitUntil: 'networkidle0' });
+    assert.ok(await wide() <= 0, '首页');
+    await startFromHome(page, base, make('慢'));
+    await page.waitForSelector('.spent', { timeout: 15_000 });
+    assert.match((await text(page, '.spent'))[0], /已用 \d+ 秒，标准模式做一个约 1 分钟/);
+    await shot(page, '生成中');
+    await settle(page, 1);
+    assert.ok(await wide() <= 0, '工作台');
+    await shot(page, '接着改');
+    if (PHONE) {
+      for (const width of [390, 320]) {
+        await page.setViewport({ width, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+        await new Promise((r) => setTimeout(r, 200));
+        const sizes = await page.evaluate(() => ({
+          stage: document.querySelector('.stage').clientWidth,
+          right: Math.max(...[...document.querySelectorAll('.bar button, .top a, .revise-bar, .ready button')].map((b) => b.getBoundingClientRect().right)),
+        }));
+        assert.equal(sizes.stage, width, '预览要占满屏幕宽度');
+        assert.ok(sizes.right <= width, `按钮超出屏幕 ${width}：${sizes.right}`);
+      }
+    }
+    const shown = await page.$eval('.revise-bar', (b) => { const r = b.getBoundingClientRect(); return r.height >= 44 && r.bottom <= innerHeight; });
+    assert.equal(shown, PHONE);
+    if (!PHONE) return;
+    await page.click('.revise-bar');
+    await page.waitForFunction(() => document.activeElement === document.querySelector('.composer textarea'));
+    assert.equal(await page.$eval('.work', (w) => w.dataset.chat), 'true');
   }),
   scene('接口：别的来源和重复编号', async (page) => {
     const cookie = (await fetch(`${base}/api/me`)).headers.get('set-cookie').split(';')[0];
@@ -228,5 +430,5 @@ await scene('死循环：点按钮后卡死，主页面反应时间', async (pag
 const bad = results.filter((r) => r !== '通过').length;
 console.log(`共 ${results.length}，没过 ${bad}`);
 stop();
-await app.stop(); mock.stop();
+await Promise.all([app.stop(), tight.stop()]); mock.stop();
 process.exit(bad ? 1 : 0);

@@ -54,6 +54,8 @@ a { color: inherit; }
 .composer textarea::placeholder { color: #6b7b84; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
 .composer-note { margin-top: 7px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.composer-bar[data-wide="true"] { flex-wrap: wrap; }
+.composer-bar[data-wide="true"] .button { flex: 1 1 100%; white-space: normal; }
 .composer-note em { font-style: normal; font-weight: 600; color: var(--ink); }
 .composer-note .left { margin-left: 10px; }
 .composer-note .closed { display: block; }
@@ -72,14 +74,22 @@ a { color: inherit; }
 .home h1 { margin: 11vh 0 28px; font-size: clamp(27px, 8.2vw, 58px); line-height: 1.18; font-weight: 800; letter-spacing: -.02em; }
 .home .composer { padding: 20px 20px 14px; border-radius: 18px; }
 .home .composer textarea { font-size: 18px; }
-.home .tape { margin: 10px 0 4px -20px; }
-.examples { margin-top: 34px; }
-.examples h2 { font-size: 14px; font-weight: 600; color: var(--muted); }
+.examples, .mine { margin-top: 34px; }
+.examples h2, .mine h2 { font-size: 14px; font-weight: 600; color: var(--muted); }
 .examples ul { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 12px; }
-.examples button { display: flex; flex-direction: column; justify-content: flex-start; gap: 4px; width: 100%; height: 100%; padding: 14px 16px 16px; text-align: left; background: #dbe3e6; border-radius: 12px; transition: background .15s; }
-.examples button:hover { background: var(--panel); }
+.examples li { display: flex; flex-direction: column; background: #dbe3e6; border-radius: 12px; transition: background .15s; }
+.examples li:hover { background: var(--panel); }
+.example { flex: 1; display: flex; flex-direction: column; justify-content: flex-start; gap: 4px; padding: 14px 16px 10px; text-align: left; border-radius: 12px; }
 .examples b { font-size: 16px; }
 .examples span { font-size: 13.5px; color: var(--muted); }
+.use { align-self: flex-start; min-height: 40px; margin: 0 16px 14px; padding: 4px 14px; font-weight: 600; }
+.use:disabled { color: #75858d; }
+.mine ul { margin-top: 8px; }
+.mine li { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); }
+.mine a { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; padding: 11px 0; text-decoration: none; }
+.mine a:hover b { text-decoration: underline; }
+.mine b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mine span { font-size: 13px; color: var(--muted); }
 .scope { margin-top: 28px; display: grid; gap: 6px; font-size: 13.5px; color: var(--muted); }
 .scope b { color: var(--ink); font-weight: 600; }
 
@@ -91,11 +101,17 @@ a { color: inherit; }
 .top { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; padding: 0 18px; }
 .top h1 { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .version { font: 700 13px/20px var(--figures); background: var(--tape); padding: 1px 8px; border-radius: 4px; white-space: nowrap; }
-.trial-note { margin-left: auto; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.keep-note { margin-left: auto; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.new { flex: none; line-height: 22px; text-decoration: none; }
 .chat { display: flex; flex-direction: column; min-height: 0; padding: 0 12px 12px; }
 .runs { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 18px; }
 .run + .run { margin-top: 26px; padding-top: 24px; border-top: 1px solid var(--line); }
 .ask { width: fit-content; max-width: 92%; margin-left: auto; padding: 9px 14px; border-radius: 14px 14px 4px 14px; background: var(--ink); color: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.reply { margin-top: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.picks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.picks .quiet { min-height: 38px; padding: 6px 13px; font-size: 14px; text-align: left; white-space: normal; }
+.by, .spent { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 
 .steps { margin-top: 16px; }
 .steps li { position: relative; display: grid; grid-template-columns: auto 1fr auto; column-gap: 9px; align-items: baseline; padding: 3px 0 7px 22px; }
@@ -139,7 +155,13 @@ a { color: inherit; }
 .over { z-index: 5; background: var(--panel); }
 
 .preview { height: 100%; display: flex; flex-direction: column; }
-.runtime-error { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; background: #fbeae6; color: var(--bad); font-size: 13.5px; overflow-wrap: anywhere; }
+.strip { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 12px; font-size: 13.5px; overflow-wrap: anywhere; }
+.strip p { flex: 1; }
+.strip.bad { background: #fbeae6; color: var(--bad); }
+.strip.ready { background: #dff0ea; }
+.ready b { margin-right: 10px; font-size: 16px; color: var(--good); }
+.ready .revise { min-height: 40px; padding: 4px 16px; font-weight: 600; }
+.revise-bar { display: none; }
 .stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .screen { position: absolute; inset: 0; margin: 0 auto; background: #fff; }
 .screen[data-hidden="true"] { opacity: 0; pointer-events: none; z-index: -1; }
@@ -155,12 +177,17 @@ a { color: inherit; }
 .code .gutter { position: sticky; left: 0; flex: none; padding-right: 10px; text-align: right; color: #788890; background: var(--panel); user-select: none; }
 
 @media (max-width: 820px) {
-  .work { grid-template: 48px auto minmax(0, 1fr) / minmax(0, 1fr); }
+  .work { grid-template: 48px auto minmax(0, 1fr) auto / minmax(0, 1fr); }
   .output { display: contents; }
   .bar { grid-row: 2; background: var(--panel); border-top: 1px solid var(--line); }
   .chat-tab { display: block; }
-  .trial-note { display: none; }
+  .keep-note { display: none; }
+  .new { margin-left: auto; }
   .chat, .panes { grid-row: 3; grid-column: 1; }
+  .chat { grid-row: 3 / 5; }
+  /* 预览和代码下面一直有“接着改”，不用先找到聊天。 */
+  .work[data-chat="false"] .revise-bar { display: block; grid-row: 4; grid-column: 1; min-height: 48px; margin: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+  .ready .revise { display: none; }
   .chat { z-index: 10; background: var(--board); padding: 10px 10px 10px; }
   .work[data-chat="false"] .chat { visibility: hidden; }
   .work[data-chat="true"] .tab:not(.chat-tab) { background: none; font-weight: 400; color: var(--muted); }
@@ -171,6 +198,8 @@ a { color: inherit; }
 }
 @media (max-width: 400px) {
   .modes span { padding: 5px 8px; }
+  .tab { padding: 4px 10px; }
+  .tabs, .tools { gap: 4px; }
   .button { padding: 8px 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
