@@ -59,6 +59,46 @@ const CASES = [
   ['为什么各分类占比加起来有时候不是 100%？顺便改成保留一位小数', 'build', '混合', { tool: true, mustReply: true }],
   ['再讲一个', 'answer', '指代', { before: JOKED }],
   ['就按第二个', 'build', '指代', { before: ASKED }],
+  ['麻烦帮我做一个倒计时器好吗', 'build', '礼貌请求'],
+  ['能不能给我做个每日喝水打卡工具', 'build', '礼貌请求'],
+  ['我想学英语口语，但一直坚持不下来', 'answer', '只说愿望'],
+  ['我最近好想养成早睡早起的习惯', 'answer', '只说愿望'],
+  ['就做第二个', 'build', '建议指代', {
+    before: {
+      prompt: '番茄工作法是什么？',
+      kind: 'answer',
+      reply: '番茄工作法是专注 25 分钟、休息 5 分钟的时间管理方法。',
+      suggestions: ['做一个番茄钟', '做每日专注统计表', '做任务清单'],
+    },
+    mustMatch: /专注统计|统计表/,
+  }],
+  ['我要第三个', 'build', '建议指代', {
+    before: {
+      prompt: '怎么养成存钱习惯？',
+      kind: 'answer',
+      reply: '可以先记录每天开销并设定存钱目标。',
+      suggestions: ['做日常记账本', '做每周预算表', '做存钱罐目标打卡'],
+    },
+    mustMatch: /存钱/,
+  }],
+  ['行，就照刚才说的做', 'build', '照前面做', {
+    before: {
+      prompt: '我每天要喝 8 杯水，每杯 250 毫升，早上 9 点到晚上 9 点之间，先说说思路',
+      kind: 'answer',
+      reply: '可以做一个喝水打卡页，按时段提醒该喝第几杯并记录总毫升数。',
+      suggestions: ['做成喝水打卡工具'],
+    },
+    mustMatch: /250/,
+  }],
+  ['好，按刚才定好的参数帮我做出来', 'build', '照前面做', {
+    before: {
+      prompt: '我想练深蹲，每天 3 组，每组 15 个，组间休息 45 秒，先帮我看看合理吗',
+      kind: 'answer',
+      reply: '这个强度很适合循序渐进，注意动作标准和呼吸。',
+      suggestions: ['做深蹲计时打卡页'],
+    },
+    mustMatch: /45/,
+  }],
 ];
 
 const [mode, only] = process.argv.slice(2);
@@ -84,7 +124,7 @@ function seed(cookie, { tool, before }) {
     db.createProject({ id, owner, title: '新项目', currentVersion: 0, createdAt: now, openedAt: now });
     const past = before ?? { prompt: '做个记账小工具', kind: 'build', reply: '', suggestions: [] };
     const messageId = db.addMessage(id, { role: 'user', content: past.prompt });
-    const list = past.kind === 'ask' ? past.suggestions.map((o, i) => `\n${i + 1}. ${o}`).join('') : '';
+    const list = past.suggestions?.length ? past.suggestions.map((o, i) => `\n${i + 1}. ${o}`).join('') : '';
     db.addMessage(id, { role: 'assistant', content: tool ? '（做好了版本 1：日常记账）\n做好了，可以记收入和支出，按月看总额和占比。' : past.reply + list });
     if (tool) db.commitVersion({ projectId: id, html, plan: { ...plan, dropped: [], voice: { needed: false, lines: [] } }, source: 'create', at: now }, 0);
     db.addRun({
@@ -102,10 +142,16 @@ async function ask(c) {
   const id = c.tool || c.before ? seed(v.cookie, c) : (await v.call('/api/projects', { prompt: c.say, mode })).body.id;
   const runId = c.tool || c.before ? uuid() : (await v.project(id)).runs[0].id;
   const { last } = await v.call(`/api/projects/${id}/plan`, { runId, prompt: c.say, mode });
-  const right = last.kind === c.want && last.stage !== 'failed' && (!c.mustReply || !!last.reply) && (!c.fact || c.fact.test(last.reply));
+  const detailText = `${last.request || ''} ${last.plan?.title || ''} ${last.plan?.features?.join(' ') || ''}`;
+  const right = last.kind === c.want && last.stage !== 'failed'
+    && (!c.mustReply || !!last.reply)
+    && (!c.fact || c.fact.test(last.reply))
+    && (!c.mustMatch || c.mustMatch.test(detailText));
   return {
-    ...c, before: undefined, got: last.kind ?? '没做成', right, model: last.models.plan?.model, fallback: last.models.plan?.fallback?.reason,
-    seconds: (last.timings.plan ?? 0) / 1000, error: last.error, reply: last.reply, suggestions: last.suggestions, plan: last.plan, tokens: last.usage,
+    ...c, before: undefined, fact: undefined, mustMatch: undefined, got: last.kind ?? '没做成', right,
+    model: last.models.plan?.model, fallback: last.models.plan?.fallback?.reason,
+    seconds: (last.timings.plan ?? 0) / 1000, error: last.error, reply: last.reply,
+    suggestions: last.suggestions, request: last.request, plan: last.plan, tokens: last.usage,
   };
 }
 
@@ -114,11 +160,14 @@ const results = [];
 await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) results.push(await ask(queue.shift())); }));
 results.sort((x, y) => x.no - y.no);
 for (const r of results) {
-  console.log(`${r.right ? '对' : '错'} ${r.no}. ${r.say}｜应为 ${r.want}，判为 ${r.got}｜${r.model}${r.fallback ? `（换备用：${r.fallback}）` : ''} ${r.seconds.toFixed(1)} 秒${r.error ? `｜${r.error}` : ''}`);
+  const extra = r.request ? `｜req:${r.request}` : '';
+  console.log(`${r.right ? '对' : '错'} ${r.no}. ${r.say}｜应为 ${r.want}，判为 ${r.got}｜${r.model}${r.fallback ? `（换备用：${r.fallback}）` : ''} ${r.seconds.toFixed(1)} 秒${extra}${r.error ? `｜${r.error}` : ''}`);
 }
-const strict = results.filter((r) => ['闲聊', '明确要做'].includes(r.type) && !r.right).length;
+const old24 = results.filter((r) => r.no <= 24);
+const new8 = results.filter((r) => r.no > 24);
+const strict = old24.filter((r) => ['闲聊', '明确要做'].includes(r.type) && !r.right).length;
 const sum = (k) => results.flatMap((r) => r.tokens).reduce((n, u) => n + u[k], 0);
-console.log(`${mode}：对 ${results.filter((r) => r.right).length}/${results.length}，闲聊和明确要做错 ${strict} 句；用量 输入 ${sum('input')}，输出 ${sum('output')}`);
+console.log(`${mode}：总计 ${results.filter((r) => r.right).length}/${results.length}（原 24 句 ${old24.filter((r) => r.right).length}/${old24.length}，闲聊和明确要做错 ${strict} 句；新 8 句 ${new8.filter((r) => r.right).length}/${new8.length}）；用量 输入 ${sum('input')}，输出 ${sum('output')}`);
 if (process.env.OUT) writeFileSync(process.env.OUT, JSON.stringify(results, null, 2));
 db.close();
 await app.stop();

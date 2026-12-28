@@ -6,20 +6,21 @@ import {
 } from '../lib/limits.ts';
 import { FALLBACK, MODEL_LABEL, modeOf } from '../lib/modes.ts';
 import type {
-  ModeId, ModelId, ModelUse, ProjectSummary, ProjectView, RunView, SavedData, StepId, StreamEvent, TrialResult, Usage, Verdict,
+  ModeId, ModelId, ModelUse, ProjectSummary, ProjectView, RunView, SavedData, StepId, StreamEvent, TrialFailure, TrialResult, Usage, Verdict,
 } from '../lib/types.ts';
+import { checkScriptSyntax } from './check.ts';
 import { HttpError, logError } from './errors.ts';
 import { Cancelled, ModelError, streamChat, type ChatResult } from './models.ts';
 import { parsePlan, PlanError } from './plan.ts';
-import { codeMessages, planMessages, type Asked, type Message } from './prompts.ts';
+import { codeMessages, planMessages, repairMessages, type Asked, type Message } from './prompts.ts';
 import { dailyCaps, parallelCaps, quota, type Scope, type Who } from './quota.ts';
-import { BUSY, isStale } from './runs.ts';
+import { BUSY, INTERRUPTED, isStale } from './runs.ts';
 import { ownerOf, store, type Project, type Run } from './store.ts';
 
 type Emit = (event: StreamEvent) => void;
 
-const INTERRUPTED = '生成被中断了。';
 const DAY = 86_400_000;
+export class CodeError extends Error {}
 
 // ---------- 读 ----------
 
@@ -42,7 +43,7 @@ function settled(id: string): RunView {
 const view = (run: Run): RunView => {
   const {
     projectId: _p, owner: _o, messageId: _m, answers: _a, charged: _ch, usedDeepseek: _d, failure: _f,
-    candidate: _c, stageAt: _s, touchedAt: _t, ...rest
+    candidate: _c, repairStarted: _rs, repairKind: _rk, repairError: _re, stageAt: _s, touchedAt: _t, ...rest
   } = run;
   return rest;
 };
@@ -104,10 +105,10 @@ type Fresh = Pick<Run, 'id' | 'projectId' | 'owner' | 'prompt' | 'mode' | 'baseV
 function newRun(input: Fresh): Run {
   const now = Date.now();
   return {
-    stage: 'queued', kind: null, reply: '', suggestions: [], retryOf: null, plan: null, note: '', models: {}, timings: {}, usage: [],
+    stage: 'queued', kind: null, reply: '', suggestions: [], retryOf: null, request: '', plan: null, note: '', models: {}, timings: {}, usage: [],
     failedStep: null, error: null, resultVersion: null, retriesLeft: MAX_RETRIES,
     answers: null, charged: false, usedDeepseek: modeOf(input.mode).model === 'deepseek-flash', failure: null,
-    candidate: null, stageAt: now, touchedAt: now, ...input,
+    candidate: null, repaired: false, repairStarted: false, repairKind: null, repairError: null, stageAt: now, touchedAt: now, ...input,
   };
 }
 
@@ -188,7 +189,7 @@ const openRun = (projectId: string, input: StartInput, who: Who): Run => store()
       retryOf: old.id, retriesLeft: old.retriesLeft - 1,
       // 规划已经做好、版本也没变过，就不再花钱重做一遍。
       ...(old.plan && old.baseVersion === project.currentVersion && {
-        kind: old.kind, reply: old.reply, plan: old.plan, models: { plan: old.models.plan }, timings: { plan: old.timings.plan },
+        kind: old.kind, reply: old.reply, request: old.request ?? '', plan: old.plan, models: { plan: old.models.plan }, timings: { plan: old.timings.plan },
       }),
     });
     admit(who, { message: false, deepseek });
@@ -211,13 +212,26 @@ const openRun = (projectId: string, input: StartInput, who: Who): Run => store()
 /** 备用模型今天不能再用。消息直接给用户看。 */
 class NoBackup extends Error {}
 
+function ensureAlive(runId: string, activeStage: Run['stage'], step: StepId, signal: AbortSignal): void {
+  if (signal.aborted) throw new Cancelled();
+  const latest = store().getRun(runId);
+  if (!latest || latest.stage !== activeStage) throw new Cancelled();
+  if (isStale(latest)) {
+    store().advance(runId, activeStage, { stage: 'interrupted', failedStep: step, error: INTERRUPTED, failure: '太久没有动静' });
+    throw new Cancelled();
+  }
+}
+
 async function callWithFallback<T>(
   run: Run, who: Who, step: StepId, messages: Message[], emit: Emit, signal: AbortSignal,
   accept: (result: ChatResult) => T,
 ): Promise<T> {
+  const activeStage: Run['stage'] = step === 'plan' ? 'planning' : step === 'repair' ? 'repairing' : 'coding';
   let usage: Usage[] = run.usage;
   const attempt = async (use: ModelUse): Promise<T> => {
-    store().updateRun(run.id, { models: { ...run.models, [step]: use } });
+    ensureAlive(run.id, activeStage, step, signal);
+    const currentModels = store().getRun(run.id)?.models ?? run.models;
+    store().updateRun(run.id, { models: { ...currentModels, [step]: use } });
     emit({ t: 'model', step, use });
     let touched = Date.now();
     const keepAlive = () => {
@@ -239,7 +253,8 @@ async function callWithFallback<T>(
   try {
     return await attempt({ model: first, fallback: null });
   } catch (error) {
-    if (!(error instanceof ModelError) && !(error instanceof PlanError)) throw error;
+    if (!(error instanceof ModelError) && !(error instanceof PlanError) && !(error instanceof CodeError)) throw error;
+    ensureAlive(run.id, activeStage, step, signal);
     const reason = error.message;
     const backup = FALLBACK[first];
     if (backup === 'deepseek-flash' && !store().getRun(run.id)?.usedDeepseek) {
@@ -252,9 +267,9 @@ async function callWithFallback<T>(
   }
 }
 
-/** ModelError 和 PlanError 的文字都是程序里写死的，可以直接进日志。 */
+/** ModelError、PlanError 和 CodeError 的文字都是程序生成的，可以直接进日志。 */
 function failRun(run: Run, step: StepId, error: unknown): void {
-  const from = step === 'plan' ? 'planning' : 'coding';
+  const from = step === 'plan' ? 'planning' : step === 'repair' ? 'repairing' : 'coding';
   if (error instanceof Cancelled) {
     store().advance(run.id, from, { stage: 'interrupted', failedStep: step, error: INTERRUPTED, failure: '页面断开' });
     return;
@@ -263,7 +278,7 @@ function failRun(run: Run, step: StepId, error: unknown): void {
     store().advance(run.id, from, { stage: 'failed', failedStep: step, error: error.message, failure: '备用模型次数用完' });
     return;
   }
-  const known = error instanceof ModelError || error instanceof PlanError;
+  const known = error instanceof ModelError || error instanceof PlanError || error instanceof CodeError;
   if (!known) logError(`harness:${step}`, error);
   const reason = known ? error.message : '程序出错';
   store().advance(run.id, from, {
@@ -287,7 +302,7 @@ function conclude(run: Run, verdict: Verdict): void {
       return;
     }
     if (!store().advance(run.id, 'planning', { ...verdict, timings, stage: 'replied' })) return;
-    const options = verdict.kind === 'ask' ? verdict.suggestions.map((o, i) => `\n${i + 1}. ${o}`).join('') : '';
+    const options = verdict.suggestions.map((o, i) => `\n${i + 1}. ${o}`).join('');
     store().addMessage(run.projectId, { role: 'assistant', content: verdict.reply + options });
   });
 }
@@ -342,6 +357,11 @@ const startCoding = (projectId: string, runId: string, who: Who): Run => store()
 
 export async function runCode(projectId: string, who: Who, runId: string, emit: Emit, signal: AbortSignal): Promise<void> {
   projectOf(projectId, who);
+  if (signal.aborted) {
+    const cancelled = store().advance(runId, 'planned', { stage: 'interrupted', failedStep: 'code', error: INTERRUPTED, failure: '页面断开' });
+    emit({ t: 'run', run: view(cancelled ?? runOf(projectId, runId)) });
+    return;
+  }
   const run = startCoding(projectId, runId, who);
   if (run.stage === 'failed') {
     emit({ t: 'run', run: settled(run.id) });
@@ -352,8 +372,15 @@ export async function runCode(projectId: string, who: Who, runId: string, emit: 
   try {
     const plan = run.plan!;
     const base = store().getVersion(projectId, run.baseVersion);
-    const messages = codeMessages({ prompt: run.prompt, plan, asked: askedBefore(run), currentHtml: base?.html });
-    const reply = await callWithFallback(run, who, 'code', messages, emit, signal, (r) => splitReply(r.text));
+    const messages = codeMessages({ prompt: run.prompt, request: run.request, plan, asked: askedBefore(run), currentHtml: base?.html });
+    const reply = await callWithFallback(run, who, 'code', messages, emit, signal, (r) => {
+      const parsed = splitReply(r.text);
+      if (/<\/html>\s*$/i.test(parsed.html)) {
+        const syntax = checkScriptSyntax(parsed.html);
+        if (syntax) throw new CodeError(syntax);
+      }
+      return parsed;
+    });
     const timings = { ...run.timings, code: Date.now() - run.stageAt };
     const problem = checkHtml(reply.html, base
       ? { html: base.html, keepsFeatures: plan.features.length >= base.plan.features.length }
@@ -373,6 +400,64 @@ export async function runCode(projectId: string, who: Who, runId: string, emit: 
   emit({ t: 'run', run: settled(run.id) });
 }
 
+// ---------- 报错自动修一次 ----------
+
+const startRepair = (projectId: string, runId: string): Run => store().tx(() => {
+  const run = runOf(projectId, runId);
+  if (run.stage !== 'repairing' || run.repairStarted || !run.candidate || !run.plan || !run.repairKind || run.repairKind === 'stuck') {
+    throw new HttpError(409, '这次任务不需要自动修复。');
+  }
+  return store().updateRun(runId, { repairStarted: true, stageAt: Date.now() });
+});
+
+export async function runRepair(projectId: string, who: Who, runId: string, emit: Emit, signal: AbortSignal): Promise<void> {
+  projectOf(projectId, who);
+  if (signal.aborted) {
+    const cancelled = store().advance(runId, 'repairing', { stage: 'interrupted', failedStep: 'repair', error: INTERRUPTED, failure: '页面断开' });
+    emit({ t: 'run', run: view(cancelled ?? runOf(projectId, runId)) });
+    return;
+  }
+  const run = startRepair(projectId, runId);
+  emit({ t: 'run', run: view(run) });
+
+  try {
+    const plan = run.plan!;
+    const base = store().getVersion(projectId, run.baseVersion);
+    const messages = repairMessages({
+      prompt: run.prompt,
+      request: run.request,
+      plan,
+      currentHtml: run.candidate!,
+      kind: run.repairKind as Exclude<TrialFailure, 'stuck'>,
+      error: run.repairError ?? '',
+    });
+    const reply = await callWithFallback(run, who, 'repair', messages, emit, signal, (r) => {
+      const parsed = splitReply(r.text);
+      if (/<\/html>\s*$/i.test(parsed.html)) {
+        const syntax = checkScriptSyntax(parsed.html);
+        if (syntax) throw new CodeError(syntax);
+      }
+      return parsed;
+    });
+    const timings = { ...run.timings, repair: Date.now() - run.stageAt };
+    const problem = checkHtml(reply.html, base
+      ? { html: base.html, keepsFeatures: plan.features.length >= base.plan.features.length }
+      : undefined);
+    if (problem) {
+      store().advance(run.id, 'repairing', {
+        timings, note: reply.note, stage: 'failed', failedStep: 'repair', error: problem, failure: problem,
+      });
+    } else if (store().advance(run.id, 'repairing', {
+      timings, note: reply.note, stage: 'trial', stageAt: Date.now(), candidate: reply.html,
+    })) {
+      emit({ t: 'html', html: reply.html });
+    }
+  } catch (error) {
+    failRun(run, 'repair', error);
+  }
+  emit({ t: 'run', run: settled(run.id) });
+}
+
 // ---------- 试运行结果 ----------
 
 /** 第一次上报定结果，之后再报什么都不改，只把现状还回去。 */
@@ -380,18 +465,27 @@ export function finishTrial(projectId: string, who: Who, runId: string, result: 
   projectOf(projectId, who);
   const finished = store().tx(() => {
     const run = runOf(projectId, runId);
-    if (!BUSY.includes(run.stage)) return false;
+    if (!BUSY.includes(run.stage) || run.stage === 'repairing') return false;
     if (run.stage !== 'trial' || !run.candidate || !run.plan) throw new HttpError(409, '这次任务还没有到试运行。');
 
-    const timings = { ...run.timings, trial: Date.now() - run.stageAt };
+    const timings = { ...run.timings, trial: (run.timings.trial ?? 0) + (Date.now() - run.stageAt) };
     if (!result.ok) {
+      if (result.kind !== 'stuck' && !run.repaired) {
+        const safeError = result.error.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 300);
+        store().updateRun(run.id, {
+          timings, stage: 'repairing', stageAt: Date.now(),
+          repaired: true, repairStarted: false, repairKind: result.kind, repairError: safeError,
+        });
+        return false;
+      }
       store().updateRun(run.id, {
         timings, stage: 'failed', failedStep: 'trial', error: result.error.slice(0, 300), failure: `试运行：${result.kind}`,
       });
       return true;
     }
     const number = store().commitVersion({
-      projectId, html: run.candidate, plan: run.plan, source: run.baseVersion === 0 ? 'create' : 'edit', at: Date.now(),
+      projectId, html: run.candidate, plan: run.plan,
+      source: run.repaired ? 'repair' : run.baseVersion === 0 ? 'create' : 'edit', at: Date.now(),
     }, run.baseVersion);
     if (number === null) {
       store().updateRun(run.id, {

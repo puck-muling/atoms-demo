@@ -81,7 +81,8 @@ export async function streamEvents(
   work: (emit: (event: StreamEvent) => void, signal: AbortSignal) => Promise<void>,
 ): Promise<Response> {
   const abort = new AbortController();
-  req.signal.addEventListener('abort', () => abort.abort(), { once: true });
+  if (req.signal.aborted) abort.abort();
+  else req.signal.addEventListener('abort', () => abort.abort(), { once: true });
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 1024 });
   const writer = writable.getWriter();

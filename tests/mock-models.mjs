@@ -63,17 +63,20 @@ const verdict = (scene, vendor, isEdit) => {
 };
 
 createServer(async (req, res) => {
+  if (req.method !== 'POST') return res.writeHead(405).end();
   let raw = '';
   for await (const chunk of req) raw += chunk;
+  if (!raw.trim()) return res.writeHead(400).end();
   const body = JSON.parse(raw);
   const anthropic = req.url.startsWith('/anthropic');
   const vendor = body.model.startsWith('MiniMax') ? 'minimax' : 'deepseek';
   const system = anthropic ? body.system : body.messages.find((m) => m.role === 'system').content;
   const user = body.messages.find((m) => m.role === 'user').content;
   const planning = system.includes('产品规划师');
+  const repairing = user.includes('【试运行问题】');
   const ask = user.slice(Math.max(...['【用户现在说】', '【用户的要求】', '【用户的回答】'].map((m) => user.lastIndexOf(m))));
-  const scene = ask.match(/场景:([^\s，。]+)/)?.[1] ?? '';
-  console.log(JSON.stringify({ at: Date.now(), model: body.model, planning, scene, user: user.replace(/【当前代码】[\s\S]*?<\/html>/, '【当前代码】…') }));
+  const scene = ask.match(/场景:([^\s，。\n]+)/)?.[1] ?? '';
+  console.log(JSON.stringify({ at: Date.now(), model: body.model, planning, repairing, scene, user: user.replace(/【当前代码】[\s\S]*?<\/html>/, '【当前代码】…') }));
 
   if (scene === '限流' && vendor === 'minimax') return res.writeHead(429).end('{}');
   if (scene === '余额' && vendor === 'minimax') {
@@ -96,9 +99,14 @@ createServer(async (req, res) => {
   }
   if (scene === '断流' && !planning) { text('<app_html>\n<!DOCTYPE html><html><body>写到一半'); await sleep(100); return res.destroy(); }
 
-  const html = PAGES[scene] ?? COUNTER;
+  const html = scene === '修好'
+    ? (repairing ? COUNTER : PAGES['报错'])
+    : scene === '修的时候慢'
+      ? (repairing ? COUNTER : PAGES['报错'])
+      : (PAGES[scene] ?? COUNTER);
   const reply = planning ? '```json\n' + verdict(scene, vendor, user.includes('【当前代码】')) + '\n```' : '做好了一个计数器。\n\n<app_html>\n```html\n' + html + '\n```\n</app_html>';
-  for (let i = 0; i < reply.length; i += 40) { text(reply.slice(i, i + 40)); await sleep((scene === '慢' && !planning) || (scene === '想很久' && planning) ? 400 : 8); }
+  const slowChunk = (scene === '慢' && !planning) || (scene === '修的时候慢' && repairing) || (scene === '想很久' && planning);
+  for (let i = 0; i < reply.length; i += 40) { text(reply.slice(i, i + 40)); await sleep(slowChunk ? 400 : 8); }
   if (anthropic) send({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 99 } });
   else { send({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 99 } }); res.write('data: [DONE]\n\n'); }
   res.end();

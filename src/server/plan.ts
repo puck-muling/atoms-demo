@@ -53,6 +53,7 @@ export function parsePlan(raw: string, now: { isEdit: boolean; justAsked: boolea
 
   if (data.kind !== 'build') throw new PlanError('没有说明要回答还是要做');
   const title = text(data.title, 30);
+  const request = text(data.request, 300);
   const features = list(data.features, 80);
   if (!title) throw new PlanError('规划结果缺少标题');
   if (features.length < (now.isEdit ? 1 : 3)) throw new PlanError('规划结果的功能清单不完整');
@@ -61,6 +62,7 @@ export function parsePlan(raw: string, now: { isEdit: boolean; justAsked: boolea
   return {
     kind: 'build',
     reply,
+    request,
     plan: {
       title,
       features: features.slice(0, max),

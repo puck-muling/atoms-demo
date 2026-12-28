@@ -196,6 +196,24 @@ await Promise.all([
     assert.match(await settle(page, 1, 10_000), /被中断/);
     assert.ok(await page.$('.failure .button'));
   }),
+  scene('自动修复：报错后界面提示“报错了，正在自动修”，修好后做出版本 1', async (page) => {
+    await startFromHome(page, base, make('修好'));
+    await page.waitForFunction(() => document.querySelector('.steps')?.innerText.includes('报错了，正在自动修'), { timeout: 20_000 });
+    const card = await settle(page, 1);
+    assert.match(card, /做好了，版本 1/);
+    const frame = await liveFrame(page);
+    await frame.click('#add');
+    assert.equal(await frame.$eval('#n', (e) => e.textContent), '1');
+  }),
+  scene('自动修复：修的时候刷新，显示中断并能重试', async (page) => {
+    await startFromHome(page, base, make('修的时候慢'));
+    await page.waitForFunction(() => document.querySelector('.steps')?.innerText.includes('报错了，正在自动修'), { timeout: 20_000 });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    assert.match(await settle(page, 1, 15_000), /被中断/);
+    await page.click('.failure .button');
+    await page.waitForFunction(() => !document.querySelector('.failure'), { timeout: 10_000 });
+    assert.match(await settle(page, 1), /做好了，版本 1/);
+  }),
   scene('并发：另一个窗口在做时不能再提要求', async (page, context) => {
     await startFromHome(page, base, make('慢'));
     await page.waitForSelector('.code', { timeout: 15_000 });

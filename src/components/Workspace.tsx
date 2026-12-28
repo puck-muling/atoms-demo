@@ -19,7 +19,7 @@ import { usePreview } from './usePreview';
 type Start = { runId: string; mode: ModeId; prompt?: string; retryOf?: string };
 type Writing = { step: StepId; startedAt: number; thinking: boolean; text: string };
 
-const BUSY: RunView['stage'][] = ['queued', 'planning', 'planned', 'coding', 'trial'];
+const BUSY: RunView['stage'][] = ['queued', 'planning', 'planned', 'coding', 'trial', 'repairing'];
 const POLL_MS = 2000;
 
 export function Workspace({ id }: { id: string }) {
@@ -101,8 +101,22 @@ export function Workspace({ id }: { id: string }) {
       buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
       paint();
       const result = await test(html);
-      const next = await post<ProjectView>(`${api}/trial`, { runId: start.runId, ...result });
-      const accepted = next.runs.find((r) => r.id === start.runId)?.stage === 'done';
+      let next = await post<ProjectView>(`${api}/trial`, { runId: start.runId, ...result });
+      let currentRun = next.runs.find((r) => r.id === start.runId);
+      if (currentRun?.stage === 'repairing') {
+        settleTrial(null);
+        putRun(currentRun);
+        setTab('code');
+        html = '';
+        const fixed = await stream(`${api}/repair`, { runId: start.runId }, on);
+        if (fixed?.stage !== 'trial' || !html) return;
+        buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
+        paint();
+        const retried = await test(html);
+        next = await post<ProjectView>(`${api}/trial`, { runId: start.runId, ...retried });
+        currentRun = next.runs.find((r) => r.id === start.runId);
+      }
+      const accepted = currentRun?.stage === 'done';
       settleTrial(accepted ? html : null);
       setProject(next);
       if (accepted) {
@@ -302,7 +316,7 @@ export function Workspace({ id }: { id: string }) {
             </Preview>
           </div>
           {/* 预览一直留在下面运行，代码盖在上面，切换时小工具不会重新加载。 */}
-          {tab === 'code' && <div className="pane over"><CodeView code={code} writing={running && writing?.step === 'code'} /></div>}
+          {tab === 'code' && <div className="pane over"><CodeView code={code} writing={running && (writing?.step === 'code' || writing?.step === 'repair')} /></div>}
         </div>
         {/* 只在手机上显示。 */}
         {live && <button type="button" className="button revise-bar" onClick={() => write()}>接着改</button>}

@@ -27,7 +27,7 @@ docker compose up -d --build
 curl https://example.com/api/health                   # {"ok":true,"version":"v2"}
 ```
 
-Caddy 会自动申请 HTTPS 证书。更新时换一个新的 `APP_VERSION` 再执行一次；退回旧版本时换回旧的版本号，执行 `docker compose up -d --no-build`。更新前先备份数据卷；要复制数据库文件时，先停服务，或者把同名的 `-wal`、`-shm` 一起拿走。
+Caddy 会自动申请 HTTPS 证书。更新时换一个新的 `APP_VERSION` 再执行一次；退回旧版本时换回旧的版本号，执行 `docker compose up -d --no-build`。更新前先备份数据卷；要复制数据库文件时，先停服务再复制。
 
 ## 一次任务怎么走
 

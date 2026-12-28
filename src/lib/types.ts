@@ -13,7 +13,7 @@ export type Plan = {
 export type Verdict =
   | { kind: 'answer'; reply: string; suggestions: string[] }
   | { kind: 'ask'; reply: string; suggestions: string[] }
-  | { kind: 'build'; reply: string; plan: Plan };
+  | { kind: 'build'; reply: string; request: string; plan: Plan };
 export type Kind = Verdict['kind'];
 
 /** replied：回答完或问完了，没有写代码。后续接入配音和自动修复时，在 planned 之后加 voicing，在 trial 之后加 repairing。 */
@@ -23,12 +23,13 @@ export type RunStage =
   | 'planned'
   | 'coding'
   | 'trial'
+  | 'repairing'
   | 'done'
   | 'replied'
   | 'failed'
   | 'interrupted';
 
-export type StepId = 'plan' | 'code' | 'check' | 'trial';
+export type StepId = 'plan' | 'code' | 'check' | 'repair' | 'trial';
 
 /** 某一步实际用了哪个模型；换过备用模型时写明原因。 */
 export type ModelUse = {
@@ -52,6 +53,8 @@ export type RunView = {
   /** 开始时基于哪个版本；0 表示首次生成。 */
   baseVersion: number;
   retryOf: string | null;
+  request?: string;
+  repaired?: boolean;
   plan: Plan | null;
   note: string;
   models: Partial<Record<StepId, ModelUse>>;

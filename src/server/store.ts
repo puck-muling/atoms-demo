@@ -1,9 +1,9 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { AppData, Plan, ProjectSummary, RunView, SavedData } from '../lib/types.ts';
+import type { AppData, Plan, ProjectSummary, RunView, SavedData, TrialFailure } from '../lib/types.ts';
 import { dataFile, openDatabase, transaction, type Migration } from './database.ts';
-import { BUSY, isActive } from './runs.ts';
+import { BUSY, INTERRUPTED, isActive, isStale } from './runs.ts';
 
 export type Project = {
   id: string;
@@ -36,8 +36,15 @@ export type Run = RunView & {
   usedDeepseek: boolean;
   /** 没做成的类型，写进日志用，不含任何原文。 */
   failure: string | null;
-  /** 通过格式检查、等试运行结果的网页。任务一结束就清掉。 */
+  /** 通过格式检查、等试运行或自动修复时的网页。任务一结束就清掉。 */
   candidate: string | null;
+  /** 本次任务是否已经进入过自动修复。一次任务最多自动修一次。 */
+  repaired: boolean;
+  /** 自动修复接口是否已经启动，防止重复并发调用。 */
+  repairStarted: boolean;
+  /** 仅在 repairing 期间暂存待修的问题，离开 repairing 就清掉。 */
+  repairKind: TrialFailure | null;
+  repairError: string | null;
   stageAt: number;
   touchedAt: number;
 };
@@ -137,13 +144,15 @@ export class Store {
   deleteProject(id: string): void {
     this.run('DELETE FROM projects WHERE id = ?', id);
   }
-  /** 清掉这个时间以后没打开过的项目。正在做的不清。 */
+  /** 清掉这个时间以后没打开过的项目。过期任务先标成中断，真正在做的仍不清。 */
   dropUnopened(before: number): number {
+    this.interruptStale();
     return Number(this.run(
       `DELETE FROM projects WHERE opened_at < ? AND id NOT IN (SELECT project_id FROM runs WHERE ${inBusy})`, before).changes);
   }
   /** 腾位置：清掉最久没打开、又从没做出过小工具的那一个。没有可清的返回 false。 */
   dropEmptiest(before: number, owner?: string): boolean {
+    this.interruptStale();
     const row = this.one(
       `SELECT id FROM projects WHERE current_version = 0 AND opened_at < ? ${owner === undefined ? '' : 'AND owner = ?'}
        AND id NOT IN (SELECT project_id FROM runs WHERE ${inBusy}) ORDER BY opened_at LIMIT 1`,
@@ -196,8 +205,12 @@ export class Store {
     const run = this.getRun(id);
     if (!run) throw new Error('run not found');
     const next = { ...run, ...patch, touchedAt: Date.now() };
-    // 只有等试运行时才留着候选代码，没做成的不占地方。
-    if (next.stage !== 'trial') next.candidate = null;
+    // 只有等试运行或自动修复时才留着候选代码，没做成或结束后不占地方。
+    if (next.stage !== 'trial' && next.stage !== 'repairing') next.candidate = null;
+    if (next.stage !== 'repairing') {
+      next.repairKind = null;
+      next.repairError = null;
+    }
     this.run('UPDATE runs SET stage = ?, touched_at = ?, candidate = ?, detail = ? WHERE id = ?',
       next.stage, next.touchedAt, next.candidate, detailOf(next), id);
     return next;
@@ -209,6 +222,12 @@ export class Store {
   /** 只有还处在 from 阶段才推进，保证重复提交只执行一次，过期的结果也不会盖掉后来的状态。 */
   advance(id: string, from: Run['stage'], patch: Partial<Run>): Run | null {
     return this.getRun(id)?.stage === from ? this.updateRun(id, patch) : null;
+  }
+  /** 把太久没动静、已经过期不再占名额的任务标成中断。 */
+  interruptStale(): number {
+    const stale = this.all(`SELECT * FROM runs WHERE ${inBusy}`).map(toRun).filter(isStale);
+    stale.forEach((r) => this.updateRun(r.id, { stage: 'interrupted', error: INTERRUPTED, failure: '太久没有动静' }));
+    return stale.length;
   }
   /** 服务刚启动时，上次没做完的都不会再有人接着做。 */
   interruptAll(error: string): number {
@@ -232,7 +251,11 @@ export class Store {
     if (mine && w.seq <= Number(row!.seq)) return revision;
     if (w.revision !== revision && !mine) return null;
     const data = JSON.stringify(w.data);
-    if (row?.data === data) return revision;
+    if (row?.data === data) {
+      this.run('UPDATE app_data SET writer = ?, seq = ?, at = ? WHERE project_id = ?',
+        w.writer, w.seq, Date.now(), projectId);
+      return revision;
+    }
     this.run(`INSERT INTO app_data VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET
       revision = excluded.revision, writer = excluded.writer, seq = excluded.seq, data = excluded.data, at = excluded.at`,
       projectId, revision + 1, w.writer, w.seq, data, Date.now());

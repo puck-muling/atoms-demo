@@ -10,23 +10,33 @@ export type Live = { step: StepId; startedAt: number; began: number; thinking: b
 
 type StepState = 'waiting' | 'active' | 'done' | 'failed';
 
-const STEPS: { id: StepId; name: string }[] = [
+const BASE_STEPS: { id: StepId; name: string }[] = [
   { id: 'plan', name: '规划' },
   { id: 'code', name: '写代码' },
   { id: 'check', name: '检查格式' },
   { id: 'trial', name: '试运行' },
 ];
+const REPAIR_STEPS: { id: StepId; name: string }[] = [
+  { id: 'plan', name: '规划' },
+  { id: 'code', name: '写代码' },
+  { id: 'check', name: '检查格式' },
+  { id: 'repair', name: '报错了，正在自动修' },
+  { id: 'trial', name: '试运行' },
+];
 
-function stateOf(run: RunView, step: StepId): StepState {
+function stateOf(run: RunView, step: StepId, steps: { id: StepId }[]): StepState {
   if (run.stage === 'done') return 'done';
-  const order = STEPS.findIndex((s) => s.id === step);
+  const order = steps.findIndex((s) => s.id === step);
   const active: Partial<Record<RunView['stage'], StepId>> = {
-    queued: 'plan', planning: 'plan', planned: 'code', coding: 'code', trial: 'trial',
+    queued: 'plan', planning: 'plan', planned: 'code', coding: 'code', repairing: 'repair', trial: 'trial',
   };
+  const hasRepair = steps.some((s) => s.id === 'repair');
   // 失败或中断时，没记下是哪一步，就取第一个没做完的。
   const at = active[run.stage] ?? run.failedStep
-    ?? (run.timings.plan === undefined ? 'plan' : run.timings.code === undefined ? 'code' : 'trial');
-  const now = STEPS.findIndex((s) => s.id === at);
+    ?? (run.timings.plan === undefined ? 'plan'
+      : run.timings.code === undefined ? 'code'
+        : hasRepair && run.timings.repair === undefined ? 'repair' : 'trial');
+  const now = steps.findIndex((s) => s.id === at);
   if (order < now) return 'done';
   if (order > now) return 'waiting';
   return active[run.stage] ? 'active' : 'failed';
@@ -90,8 +100,10 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: 
     );
   }
 
-  // 判断出要做之前，只显示第一步。
-  const steps = run.kind === 'build' ? STEPS : STEPS.slice(0, 1);
+  // 判断出要做之前，只显示第一步；进入自动修复后加上修复步骤。
+  const hasRepair = run.stage === 'repairing' || !!run.repaired || !!run.models.repair || run.timings.repair !== undefined || run.failedStep === 'repair';
+  const fullSteps = hasRepair ? REPAIR_STEPS : BASE_STEPS;
+  const steps = run.kind === 'build' ? fullSteps : fullSteps.slice(0, 1);
   return (
     <article className="run" data-kind={run.kind}>
       <p className="ask">{run.prompt}</p>
@@ -99,14 +111,15 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: 
 
       <ol className="steps">
         {steps.map(({ id, name }) => {
-          const state = stateOf(run, id);
+          const state = stateOf(run, id, steps);
           const use = run.models[id];
           const time = run.timings[id];
           const active = state === 'active';
           const swapped = fallbackText(use);
+          const label = id === 'repair' && !active ? '自动修复' : name;
           return (
             <li key={id} data-step={id} data-state={state}>
-              <span className="step-name">{run.kind === 'build' ? name : '看看你要什么'}</span>
+              <span className="step-name">{run.kind === 'build' ? label : '看看你要什么'}</span>
               <span className="step-model">{use && MODEL_LABEL[use.model]}</span>
               <span className="step-time">
                 {active && live
@@ -114,7 +127,7 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick }: 
                   : time !== undefined && state !== 'waiting' ? seconds(time) : ''}
               </span>
               {swapped && <p className="swapped">{swapped}</p>}
-              {id === 'code' && active && live && live.lines > 0 && (
+              {(id === 'code' || id === 'repair') && active && live && live.lines > 0 && (
                 <Tape value={live.lines} major={100} pxPerUnit={0.45} label={`已写 ${live.lines} 行`} />
               )}
             </li>

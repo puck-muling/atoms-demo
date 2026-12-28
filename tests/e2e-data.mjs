@@ -99,17 +99,17 @@ await check('特别大的请求：30 MB 边收边断，内存不跟着涨', asyn
   assert.equal(await padded(`/api/projects/${id}/data`, 'PUT', 1025 * KB), 413);
 });
 
-await check('试运行：重复上报、报相反的结果都不改；格式不对的不收', async () => {
+await check('试运行：自动修一次、修不好不再二修、重复上报不改、日志不记报错原文', async () => {
   const start = async (scene) => {
     const opened = await a.open(scene);
     const path = `/api/projects/${opened.body.id}`;
     const runId = (await a.project(opened.body.id)).runs[0].id;
     await a.call(`${path}/plan`, { runId, mode: 'standard' });
     await a.call(`${path}/code`, { runId });
-    const end = (async (body) => {
+    const end = async (body) => {
       const r = await a.call(`${path}/trial`, { runId, ...body });
       return [r.status, r.body.runs?.[0].stage, r.body.currentVersion];
-    });
+    };
     return { path, runId, end };
   };
   const good = await start('正常');
@@ -117,12 +117,66 @@ await check('试运行：重复上报、报相反的结果都不改；格式不�
   const many = await Promise.all(Array.from({ length: 8 }, () => good.end({ ok: true })));
   many.forEach((r) => assert.deepEqual(r, [200, 'done', 1]));
   assert.deepEqual(await good.end({ ok: false, kind: 'runtime', error: 'x' }), [200, 'done', 1]);
+
+  // 第一次报 runtime 进入 repairing，重复上报不改，修完后仍报错才失败，且不再二修。
   const poor = await start('正常');
   const marker = '隐私标记 someone@example.com /Users/someone/secret';
+  assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'repairing', 0]);
+  const dup = await Promise.all([
+    poor.end({ ok: false, kind: 'runtime', error: marker }),
+    poor.end({ ok: true }),
+  ]);
+  dup.forEach((r) => assert.deepEqual(r, [200, 'repairing', 0]));
+  assert.equal((await a.call(`${poor.path}/repair`, { runId: poor.runId })).last.stage, 'trial');
+  assert.equal((await a.call(`${poor.path}/repair`, { runId: poor.runId })).status, 409);
   assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'failed', 0]);
   assert.deepEqual(await poor.end({ ok: true }), [200, 'failed', 0]);
+
+  // stuck 卡死直接失败，不进入自动修复。
+  const stuck = await start('正常');
+  assert.deepEqual(await stuck.end({ ok: false, kind: 'stuck', error: '卡死' }), [200, 'failed', 0]);
+
   const logs = app.output.join('');
   assert.ok(logs.includes('试运行：runtime') && !logs.includes('隐私标记') && !logs.includes('someone'));
+});
+
+await check('自动修复：修好不扣消息和制作次数，修的时候重启标成中断且清掉候选代码', async () => {
+  const v = new Visitor('10.0.6.1');
+  const before = await v.me();
+  const opened = await v.open('修好');
+  const pid = opened.body.id;
+  const runId = (await v.project(pid)).runs[0].id;
+  await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'standard' });
+  await v.call(`/api/projects/${pid}/code`, { runId });
+  assert.equal((await v.call(`/api/projects/${pid}/trial`, { runId, ok: false, kind: 'runtime', error: 'missingFunction' })).body.runs[0].stage, 'repairing');
+  assert.equal((await v.call(`/api/projects/${pid}/repair`, { runId })).last.stage, 'trial');
+  assert.equal((await v.call(`/api/projects/${pid}/trial`, { runId, ok: true })).body.currentVersion, 1);
+  assert.deepEqual(await v.me(), { ...before, messages: before.messages - 1, builds: before.builds - 1 });
+
+  const opened2 = await v.open('修的时候慢');
+  const pid2 = opened2.body.id;
+  const runId2 = (await v.project(pid2)).runs[0].id;
+  await v.call(`/api/projects/${pid2}/plan`, { runId: runId2, mode: 'standard' });
+  await v.call(`/api/projects/${pid2}/code`, { runId: runId2 });
+  await v.call(`/api/projects/${pid2}/trial`, { runId: runId2, ok: false, kind: 'runtime', error: 'missingFunction' });
+  const cut = v.call(`/api/projects/${pid2}/repair`, { runId: runId2 }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 800));
+  const beforeRestart = await v.me();
+  await restart('kill');
+  await cut;
+  const [run2] = (await v.project(pid2)).runs;
+  assert.deepEqual([run2.stage, run2.error], ['interrupted', '服务重启了，这次没有做完，可以重试。']);
+  const db = new DatabaseSync(join(dir, 'app.db'), { readOnly: true });
+  assert.equal(db.prepare('SELECT count(*) AS n FROM runs WHERE candidate IS NOT NULL').get().n, 0);
+  db.close();
+  // 重试：重新写代码、触发修复并最终做成，制作次数不重复扣。
+  await v.call(`/api/projects/${pid2}/plan`, { runId: uuid(), retryOf: runId2, mode: 'standard' });
+  const retryRunId = (await v.project(pid2)).runs.at(-1).id;
+  await v.call(`/api/projects/${pid2}/code`, { runId: retryRunId });
+  await v.call(`/api/projects/${pid2}/trial`, { runId: retryRunId, ok: false, kind: 'runtime', error: 'missingFunction' });
+  await v.call(`/api/projects/${pid2}/repair`, { runId: retryRunId });
+  assert.equal((await v.call(`/api/projects/${pid2}/trial`, { runId: retryRunId, ok: true })).body.currentVersion, 1);
+  assert.deepEqual(await v.me(), beforeRestart);
 });
 
 await check('没做成的候选代码不留', async () => {
