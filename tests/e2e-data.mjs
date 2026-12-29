@@ -37,7 +37,7 @@ await check('第三版：分享重启后固定版本、无私有字段，异访�
   await restart();
   const shared = await guest.call('/api/share', { token });
   assert.equal(shared.status, 200);
-  assert.deepEqual(shared.body, { number: 1, html: saved.html });
+  assert.deepEqual(shared.body, { number: 1, html: saved.html, files: saved.files });
   const revoke = { action: 'revoke', token };
   assert.equal((await guest.call(path, revoke)).status, 404);
   assert.equal((await owner.call(path, revoke)).status, 200);
@@ -133,12 +133,13 @@ await check('试运行：自动修一次、修不好不再二修、重复上报�
     const path = `/api/projects/${opened.body.id}`;
     const runId = (await a.project(opened.body.id)).runs[0].id;
     await a.call(`${path}/plan`, { runId, mode: 'standard' });
-    await a.call(`${path}/code`, { runId });
-    const end = async (body) => {
-      const r = await a.call(`${path}/trial`, { runId, ...body });
+    let { candidate } = await a.call(`${path}/code`, { runId });
+    const fix = async () => { const r = await a.call(`${path}/repair`, { runId }); candidate = r.candidate ?? candidate; return r; };
+    const end = async (body, mark = candidate) => {
+      const r = await a.trial(opened.body.id, runId, mark, body);
       return [r.status, r.body.runs?.[0].stage, r.body.currentVersion];
     };
-    return { path, runId, end };
+    return { path, runId, end, fix, mark: () => candidate };
   };
   const good = await start('正常');
   for (const body of [{}, { ok: 'true' }, { ok: 1 }, { ok: false }, { ok: false, kind: '随便' }]) assert.equal((await good.end(body))[0], 400, JSON.stringify(body));
@@ -155,7 +156,15 @@ await check('试运行：自动修一次、修不好不再二修、重复上报�
     poor.end({ ok: true }),
   ]);
   dup.forEach((r) => assert.deepEqual(r, [200, 'repairing', 0]));
-  assert.equal((await a.call(`${poor.path}/repair`, { runId: poor.runId })).last.stage, 'trial');
+  const first = poor.mark();
+  assert.equal((await poor.fix()).last.stage, 'trial');
+  // 第一份成品的结果晚到：编号、轮次、指纹有一样对不上都不算。
+  const second = poor.mark();
+  assert.deepEqual([first.round, second.round], [1, 2]);
+  for (const mark of [first, { ...second, round: 1 }, { ...second, fingerprint: first.id }, { ...second, id: first.id }]) {
+    assert.deepEqual(await poor.end({ ok: true }, mark), [200, 'trial', 0]);
+    assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: '旧的' }, mark), [200, 'trial', 0]);
+  }
   assert.equal((await a.call(`${poor.path}/repair`, { runId: poor.runId })).status, 409);
   assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'failed', 0]);
   assert.deepEqual(await poor.end({ ok: true }), [200, 'failed', 0]);
@@ -170,23 +179,25 @@ await check('试运行：自动修一次、修不好不再二修、重复上报�
 
 await check('自动修复：修好不扣消息和制作次数，修的时候重启标成中断且清掉候选代码', async () => {
   const v = new Visitor('10.0.6.1');
+  let mark;
+  const go = async (pid, step, body) => { const r = await v.call(`/api/projects/${pid}/${step}`, body); mark = r.candidate ?? mark; return r; };
   const before = await v.me();
   const opened = await v.open('修好');
   const pid = opened.body.id;
   const runId = (await v.project(pid)).runs[0].id;
   await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'standard' });
-  await v.call(`/api/projects/${pid}/code`, { runId });
-  assert.equal((await v.call(`/api/projects/${pid}/trial`, { runId, ok: false, kind: 'runtime', error: 'missingFunction' })).body.runs[0].stage, 'repairing');
-  assert.equal((await v.call(`/api/projects/${pid}/repair`, { runId })).last.stage, 'trial');
-  assert.equal((await v.call(`/api/projects/${pid}/trial`, { runId, ok: true })).body.currentVersion, 1);
+  await go(pid, 'code', { runId });
+  assert.equal((await v.trial(pid, runId, mark, { ok: false, kind: 'runtime', error: 'missingFunction' })).body.runs[0].stage, 'repairing');
+  assert.equal((await go(pid, 'repair', { runId })).last.stage, 'trial');
+  assert.equal((await v.trial(pid, runId, mark, { ok: true })).body.currentVersion, 1);
   assert.deepEqual(await v.me(), { ...before, messages: before.messages - 1, builds: before.builds - 1 });
 
   const opened2 = await v.open('修的时候慢');
   const pid2 = opened2.body.id;
   const runId2 = (await v.project(pid2)).runs[0].id;
   await v.call(`/api/projects/${pid2}/plan`, { runId: runId2, mode: 'standard' });
-  await v.call(`/api/projects/${pid2}/code`, { runId: runId2 });
-  await v.call(`/api/projects/${pid2}/trial`, { runId: runId2, ok: false, kind: 'runtime', error: 'missingFunction' });
+  await go(pid2, 'code', { runId: runId2 });
+  await v.trial(pid2, runId2, mark, { ok: false, kind: 'runtime', error: 'missingFunction' });
   const cut = v.call(`/api/projects/${pid2}/repair`, { runId: runId2 }).catch(() => {});
   await new Promise((r) => setTimeout(r, 800));
   const beforeRestart = await v.me();
@@ -200,10 +211,10 @@ await check('自动修复：修好不扣消息和制作次数，修的时候重�
   // 重试：重新写代码、触发修复并最终做成，制作次数不重复扣。
   await v.call(`/api/projects/${pid2}/plan`, { runId: uuid(), retryOf: runId2, mode: 'standard' });
   const retryRunId = (await v.project(pid2)).runs.at(-1).id;
-  await v.call(`/api/projects/${pid2}/code`, { runId: retryRunId });
-  await v.call(`/api/projects/${pid2}/trial`, { runId: retryRunId, ok: false, kind: 'runtime', error: 'missingFunction' });
-  await v.call(`/api/projects/${pid2}/repair`, { runId: retryRunId });
-  assert.equal((await v.call(`/api/projects/${pid2}/trial`, { runId: retryRunId, ok: true })).body.currentVersion, 1);
+  await go(pid2, 'code', { runId: retryRunId });
+  await v.trial(pid2, retryRunId, mark, { ok: false, kind: 'runtime', error: 'missingFunction' });
+  await go(pid2, 'repair', { runId: retryRunId });
+  assert.equal((await v.trial(pid2, retryRunId, mark, { ok: true })).body.currentVersion, 1);
   assert.deepEqual(await v.me(), beforeRestart);
 });
 

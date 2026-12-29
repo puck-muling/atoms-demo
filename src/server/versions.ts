@@ -18,7 +18,7 @@ export function readVersions(id: string, who: Who, number: string | null): Catal
   if (!positive(n) || String(n) !== number) throw new HttpError(400, '版本号不正确。');
   const item = db.getVersion(id, n);
   if (!item) throw new HttpError(404, '找不到这个版本。');
-  return { number: n, html: item.html };
+  return { number: n, html: item.html, files: item.tree };
 }
 
 export function changeVersion(id: string, who: Who, cmd: Command) {
@@ -60,7 +60,9 @@ export function changeVersion(id: string, who: Who, cmd: Command) {
       throw new HttpError(409, '试运行已失效，请重新试运行。');
     }
     const source = 'restore' in change ? 'restore' : 'manual';
-    const number = db.commitVersion({ projectId: id, html, plan: original.plan, source, at: now }, base);
+    const number = db.commitVersion({
+      projectId: id, html, tree: 'restore' in change ? original.tree : undefined, plan: original.plan, source, at: now,
+    }, base);
     if (!number) throw new HttpError(409, '版本已更新，请刷新后查看。');
     db.openedNow(id);
     db.addMessage(id, { role: 'assistant', content: 'restore' in change

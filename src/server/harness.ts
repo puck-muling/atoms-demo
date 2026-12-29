@@ -1,21 +1,22 @@
 import 'server-only';
 import { dataBytes, readAppData } from '../lib/app-data.ts';
-import { checkHtml, splitReply } from '../lib/app-html.ts';
+import { splitReply } from '../lib/app-html.ts';
+import { singlePage, sourceSize, type Tree } from '../lib/files.ts';
 import {
   HISTORY, KEEP_DAYS, MAX_APP_DATA, MAX_EDITABLE_HTML, MAX_PROJECTS, MAX_PROMPT, MAX_RETRIES, MAX_SITE_PROJECTS,
 } from '../lib/limits.ts';
 import { FALLBACK, MODEL_LABEL, modeOf } from '../lib/modes.ts';
 import type {
-  ModeId, ModelId, ModelUse, ProjectSummary, ProjectView, RunView, SavedData, StepId, StreamEvent, TrialFailure, TrialResult, Usage, Verdict,
+  CandidateMark, ModeId, ModelId, ModelUse, ProjectSummary, ProjectView, RunView, SavedData, StepId, StreamEvent, TrialFailure, TrialResult, Usage, Verdict,
 } from '../lib/types.ts';
-import { checkScriptSyntax } from './check.ts';
+import { checkScriptSyntax, checkTree } from './check.ts';
 import { HttpError, logError } from './errors.ts';
 import { Cancelled, ModelError, streamChat, type ChatResult } from './models.ts';
 import { parsePlan, PlanError } from './plan.ts';
 import { codeMessages, planMessages, repairMessages, type Asked, type Message } from './prompts.ts';
 import { dailyCaps, parallelCaps, quota, type Scope, type Who } from './quota.ts';
 import { BUSY, INTERRUPTED, isStale } from './runs.ts';
-import { ownerOf, store, type Project, type Run } from './store.ts';
+import { newCandidate, ownerOf, store, type Project, type Run } from './store.ts';
 
 type Emit = (event: StreamEvent) => void;
 
@@ -67,11 +68,13 @@ function runOf(projectId: string, runId: string): Run {
 
 export function getProject(id: string, who: Who): ProjectView {
   const project = projectOf(id, who);
+  const version = store().getVersion(id, project.currentVersion);
   return {
     id,
     title: project.title,
     currentVersion: project.currentVersion,
-    html: store().getVersion(id, project.currentVersion)?.html ?? null,
+    html: version?.html ?? null,
+    files: version?.tree ?? null,
     saved: store().getData(id),
     runs: liveRuns(id).map(view),
   };
@@ -340,7 +343,7 @@ const startCoding = (projectId: string, runId: string, who: Who): Run => store()
   const run = runOf(projectId, runId);
   if (run.stage !== 'planned' || run.kind !== 'build' || !run.plan) throw new HttpError(409, '这次任务不能写代码。');
   const base = store().getVersion(projectId, run.baseVersion);
-  if (base && base.html.length > MAX_EDITABLE_HTML) {
+  if (base && sourceSize(base.tree) > MAX_EDITABLE_HTML) {
     return store().updateRun(runId, {
       stage: 'failed', failedStep: 'code', retriesLeft: 0, failure: '代码太长',
       error: '这个小工具的代码已经很长，再加功能容易出错。新建一个项目继续做，这里还能接着提问。',
@@ -354,6 +357,26 @@ const startCoding = (projectId: string, runId: string, who: Who): Run => store()
   }
   return store().updateRun(runId, { stage: 'coding', stageAt: Date.now(), charged: true });
 });
+
+/** 检查成品，通过就交给页面试运行。每一份都有自己的编号、轮次和指纹。 */
+function offer(run: Run, step: 'code' | 'repair', tree: Tree, note: string, emit: Emit): void {
+  const from = step === 'code' ? 'coding' : 'repairing';
+  const timings = { ...run.timings, [step]: Date.now() - run.stageAt };
+  const base = store().getVersion(run.projectId, run.baseVersion);
+  const { html, problems: [problem] } = checkTree(tree, base?.html
+    ? { html: base.html, keepsFeatures: run.plan!.features.length >= base.plan.features.length }
+    : undefined);
+  if (problem) {
+    store().advance(run.id, from, {
+      timings, note, stage: 'failed', failedStep: step === 'code' ? 'check' : 'repair', error: problem, failure: problem,
+    });
+    return;
+  }
+  const candidate = newCandidate((run.candidate?.round ?? 0) + 1, html, tree);
+  if (store().advance(run.id, from, { timings, note, stage: 'trial', stageAt: Date.now(), candidate })) {
+    emit({ t: 'candidate', candidate: { id: candidate.id, round: candidate.round, fingerprint: candidate.fingerprint, html, files: candidate.tree } });
+  }
+}
 
 export async function runCode(projectId: string, who: Who, runId: string, emit: Emit, signal: AbortSignal): Promise<void> {
   projectOf(projectId, who);
@@ -381,19 +404,7 @@ export async function runCode(projectId: string, who: Who, runId: string, emit: 
       }
       return parsed;
     });
-    const timings = { ...run.timings, code: Date.now() - run.stageAt };
-    const problem = checkHtml(reply.html, base
-      ? { html: base.html, keepsFeatures: plan.features.length >= base.plan.features.length }
-      : undefined);
-    if (problem) {
-      store().advance(run.id, 'coding', {
-        timings, note: reply.note, stage: 'failed', failedStep: 'check', error: problem, failure: problem,
-      });
-    } else if (store().advance(run.id, 'coding', {
-      timings, note: reply.note, stage: 'trial', stageAt: Date.now(), candidate: reply.html,
-    })) {
-      emit({ t: 'html', html: reply.html });
-    }
+    offer(run, 'code', singlePage(reply.html), reply.note, emit);
   } catch (error) {
     failRun(run, 'code', error);
   }
@@ -422,12 +433,11 @@ export async function runRepair(projectId: string, who: Who, runId: string, emit
 
   try {
     const plan = run.plan!;
-    const base = store().getVersion(projectId, run.baseVersion);
     const messages = repairMessages({
       prompt: run.prompt,
       request: run.request,
       plan,
-      currentHtml: run.candidate!,
+      currentHtml: run.candidate!.html,
       kind: run.repairKind as Exclude<TrialFailure, 'stuck'>,
       error: run.repairError ?? '',
     });
@@ -439,19 +449,7 @@ export async function runRepair(projectId: string, who: Who, runId: string, emit
       }
       return parsed;
     });
-    const timings = { ...run.timings, repair: Date.now() - run.stageAt };
-    const problem = checkHtml(reply.html, base
-      ? { html: base.html, keepsFeatures: plan.features.length >= base.plan.features.length }
-      : undefined);
-    if (problem) {
-      store().advance(run.id, 'repairing', {
-        timings, note: reply.note, stage: 'failed', failedStep: 'repair', error: problem, failure: problem,
-      });
-    } else if (store().advance(run.id, 'repairing', {
-      timings, note: reply.note, stage: 'trial', stageAt: Date.now(), candidate: reply.html,
-    })) {
-      emit({ t: 'html', html: reply.html });
-    }
+    offer(run, 'repair', singlePage(reply.html), reply.note, emit);
   } catch (error) {
     failRun(run, 'repair', error);
   }
@@ -460,13 +458,15 @@ export async function runRepair(projectId: string, who: Who, runId: string, emit
 
 // ---------- 试运行结果 ----------
 
-/** 第一次上报定结果，之后再报什么都不改，只把现状还回去。 */
-export function finishTrial(projectId: string, who: Who, runId: string, result: TrialResult): ProjectView {
+/** 只认当前这份成品的第一次结果。晚到的、对不上编号的都不算，只把现状还回去。 */
+export function finishTrial(projectId: string, who: Who, runId: string, mark: CandidateMark, result: TrialResult): ProjectView {
   projectOf(projectId, who);
   const finished = store().tx(() => {
     const run = runOf(projectId, runId);
     if (!BUSY.includes(run.stage) || run.stage === 'repairing') return false;
     if (run.stage !== 'trial' || !run.candidate || !run.plan) throw new HttpError(409, '这次任务还没有到试运行。');
+    const { id, round, fingerprint } = run.candidate;
+    if (mark.id !== id || mark.round !== round || mark.fingerprint !== fingerprint) return false;
 
     const timings = { ...run.timings, trial: (run.timings.trial ?? 0) + (Date.now() - run.stageAt) };
     if (!result.ok) {
@@ -484,7 +484,7 @@ export function finishTrial(projectId: string, who: Who, runId: string, result: 
       return true;
     }
     const number = store().commitVersion({
-      projectId, html: run.candidate, plan: run.plan,
+      projectId, html: run.candidate.html, tree: run.candidate.tree, plan: run.plan,
       source: run.repaired ? 'repair' : run.baseVersion === 0 ? 'create' : 'edit', at: Date.now(),
     }, run.baseVersion);
     if (number === null) {

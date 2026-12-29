@@ -3,11 +3,12 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { splitReply } from '@/lib/app-html';
+import { singlePage } from '@/lib/files';
 import { get, post, RequestError, stream } from '@/lib/client';
 import { download } from '@/lib/download';
 import { KEEP_DAYS } from '@/lib/limits';
 import { DEFAULT_MODE } from '@/lib/modes';
-import type { ModeId, ProjectView, RunView, StepId, StreamEvent } from '@/lib/types';
+import type { CandidateView, ModeId, ProjectView, RunView, StepId, StreamEvent } from '@/lib/types';
 import { VersionDialog, type Panel } from './VersionDialog';
 import { CodeView } from './CodeView';
 import { Composer } from './Composer';
@@ -84,7 +85,7 @@ export function Workspace({ id }: { id: string }) {
     let buffer = null as Writing | null;
     let frame = 0;
     const paint = () => { frame ||= requestAnimationFrame(() => { frame = 0; setWriting(buffer && { ...buffer }); }); };
-    let html = '';
+    let made = null as CandidateView | null;
     let last: RunView | null = null;
     const on = (event: StreamEvent) => {
       if (event.t === 'run') {
@@ -105,8 +106,8 @@ export function Workspace({ id }: { id: string }) {
         buffer.thinking = false;
         buffer.text += event.text;
         paint();
-      } else if (event.t === 'html') {
-        html = event.html;
+      } else if (event.t === 'candidate') {
+        made = event.candidate;
       }
     };
 
@@ -114,27 +115,31 @@ export function Workspace({ id }: { id: string }) {
       const planned = await stream(`${api}/plan`, start, on);
       if (planned?.stage !== 'planned') return;
       if (!picked.current) choose(null);
+      // 试运行结果带上成品的编号、轮次和指纹，晚到的旧结果服务器不认。
+      const report = async ({ id: mark, round, fingerprint, html }: CandidateView) => {
+        const result = await test(html);
+        return post<ProjectView>(`${api}/trial`, { runId: start.runId, candidate: { id: mark, round, fingerprint }, ...result });
+      };
       const coded = await stream(`${api}/code`, { runId: start.runId }, on);
-      if (coded?.stage !== 'trial' || !html) return;
+      if (coded?.stage !== 'trial' || !made) return;
       buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
       paint();
-      const result = await test(html);
-      let next = await post<ProjectView>(`${api}/trial`, { runId: start.runId, ...result });
+      let next = await report(made);
       let currentRun = next.runs.find((r) => r.id === start.runId);
       if (currentRun?.stage === 'repairing') {
         settleTrial(null);
         putRun(currentRun);
-        html = '';
+        made = null;
         const fixed = await stream(`${api}/repair`, { runId: start.runId }, on);
-        if (fixed?.stage !== 'trial' || !html) return;
+        made = made as CandidateView | null;
+        if (fixed?.stage !== 'trial' || !made) return;
         buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
         paint();
-        const retried = await test(html);
-        next = await post<ProjectView>(`${api}/trial`, { runId: start.runId, ...retried });
+        next = await report(made);
         currentRun = next.runs.find((r) => r.id === start.runId);
       }
       const accepted = currentRun?.stage === 'done';
-      settleTrial(accepted ? html : null);
+      settleTrial(accepted ? made.html : null);
       setProject(next);
       if (accepted) setChatOpen(false);
     } catch (error) {
@@ -417,7 +422,7 @@ export function Workspace({ id }: { id: string }) {
         html={project.html} readData={preview.readData} test={test} settle={settleTrial} onClose={() => setPanel(null)}
         onSaved={(number, html, title) => {
           settleTrial(html);
-          setProject({ ...project, html, title, currentVersion: number });
+          setProject({ ...project, html, files: singlePage(html), title, currentVersion: number });
           setPanel(null);
           setReceipt('已保存为版本 ' + number);
           open('preview');

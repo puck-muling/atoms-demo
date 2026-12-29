@@ -1,6 +1,7 @@
 import 'server-only';
-import { isEntry, isShare, isSnapshot, type Source } from '../lib/versions.ts';
-import { createHash } from 'node:crypto';
+import { copyTree, readTree, sameTree, singlePage, type Tree } from '../lib/files.ts';
+import { isEntry, isShare, type Snapshot, type Source } from '../lib/versions.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppData, Plan, ProjectSummary, RunView, SavedData, TrialFailure } from '../lib/types.ts';
 import { dataFile, openDatabase, transaction, type Migration } from './database.ts';
@@ -19,11 +20,18 @@ export type Message = { role: 'user' | 'assistant'; content: string };
 export type Version = {
   projectId: string;
   number: number;
+  /** 合成好的网页，图片只写编号。只有图片的版本是空的。 */
   html: string;
+  tree: Tree;
   plan: Plan;
   source: Source;
   at: number;
 };
+/** 等试运行的一份成品。试运行结果要对上编号、第几轮和指纹才算数。 */
+export type Candidate = { id: string; round: number; fingerprint: string; html: string; tree: Tree };
+export const newCandidate = (round: number, html: string, tree: Tree): Candidate =>
+  ({ id: randomUUID(), round, fingerprint: createHash('sha256').update(html).digest('hex').slice(0, 24), html, tree: copyTree(tree) });
+
 export type Run = RunView & {
   projectId: string;
   owner: string;
@@ -37,8 +45,8 @@ export type Run = RunView & {
   usedDeepseek: boolean;
   /** 没做成的类型，写进日志用，不含任何原文。 */
   failure: string | null;
-  /** 通过格式检查、等试运行或自动修复时的网页。任务一结束就清掉。 */
-  candidate: string | null;
+  /** 通过格式检查、等试运行或自动修复时的成品。任务一结束就清掉。 */
+  candidate: Candidate | null;
   /** 本次任务是否已经进入过自动修复。一次任务最多自动修一次。 */
   repaired: boolean;
   /** 自动修复接口是否已经启动，防止重复并发调用。 */
@@ -55,7 +63,7 @@ export type Write = { data: AppData; revision: number; writer: string; seq: numb
 /** 编号等于登录凭据，库里只存摘要，拿到数据库也冒充不了别人。 */
 export const ownerOf = (visitor: string) => createHash('sha256').update(visitor).digest('hex').slice(0, 32);
 
-const MIGRATIONS: Migration[] = [
+export const MIGRATIONS: Migration[] = [
   (db) => db.exec(`
     CREATE TABLE projects (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, current_version INTEGER NOT NULL,
@@ -95,7 +103,48 @@ const MIGRATIONS: Migration[] = [
       ticket TEXT NOT NULL, fingerprint TEXT NOT NULL, started INTEGER NOT NULL
     ) STRICT;
   `),
+  // 第四版。旧版本不补文件记录，打开时当成只有 index.html 的项目。
+  (db) => db.exec(`
+    CREATE TABLE images (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE, path TEXT NOT NULL, prompt TEXT NOT NULL,
+      mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, bytes INTEGER NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX images_project ON images (project_id);
+    CREATE TABLE version_files (
+      project_id TEXT NOT NULL, number INTEGER NOT NULL, path TEXT NOT NULL, content TEXT, image_id TEXT REFERENCES images,
+      PRIMARY KEY (project_id, number, path), CHECK ((content IS NULL) <> (image_id IS NULL)),
+      FOREIGN KEY (project_id, number) REFERENCES versions(project_id, number) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX version_files_image ON version_files (image_id);
+    CREATE TABLE steps (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      state TEXT NOT NULL, started INTEGER NOT NULL, detail TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX steps_run ON steps (run_id, id);
+    CREATE TABLE charges (
+      id TEXT PRIMARY KEY, root TEXT NOT NULL, project_id TEXT NOT NULL, kind TEXT NOT NULL, request TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'submitted', 'ok', 'failed', 'unknown')),
+      units INTEGER NOT NULL, result TEXT, at INTEGER NOT NULL, settled_at INTEGER
+    ) STRICT;
+    CREATE INDEX charges_root ON charges (root, at);
+    CREATE INDEX charges_state ON charges (state);
+    CREATE TABLE summaries (
+      project_id TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE, upto INTEGER NOT NULL, content TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+  `),
 ];
+
+function toCandidate(raw: string | number | null): Candidate | null {
+  if (typeof raw !== 'string') return null;
+  let data: unknown;
+  // 升级前留下的是一整段网页，服务启动时那次任务会标成中断，这里不用认。
+  try { data = JSON.parse(raw); } catch { return null; }
+  if (!data || typeof data !== 'object') return null;
+  const { id, round, fingerprint, html, tree } = data as Record<string, unknown>;
+  const files = readTree(tree);
+  return typeof id === 'string' && typeof round === 'number' && typeof fingerprint === 'string' && typeof html === 'string' && files
+    ? { id, round, fingerprint, html, tree: files } : null;
+}
 
 type Row = Record<string, string | number | null>;
 const inBusy = `stage IN (${BUSY.map((s) => `'${s}'`).join(', ')})`;
@@ -105,7 +154,7 @@ const toProject = (r: Row) => ({
 }) as Project;
 const toRun = (r: Row) => ({
   ...JSON.parse(r.detail as string),
-  id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: r.candidate,
+  id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: toCandidate(r.candidate),
 }) as Run;
 /** 有单独一列的字段不重复写进 detail。 */
 const detailOf = ({ id: _i, projectId: _p, owner: _o, stage: _s, touchedAt: _t, candidate: _c, ...detail }: Run) => JSON.stringify(detail);
@@ -185,14 +234,29 @@ export class Store {
   }
   getVersion(projectId: string, number: number): Version | null {
     const r = this.one('SELECT * FROM versions WHERE project_id = ? AND number = ?', projectId, number);
-    return r ? { projectId, number, html: r.html, plan: JSON.parse(r.plan as string), source: r.source, at: r.at } as Version : null;
+    if (!r) return null;
+    return { projectId, number, html: r.html, tree: this.treeOf(projectId, number, r.html as string), plan: JSON.parse(r.plan as string), source: r.source, at: r.at } as Version;
   }
-  /** 只有当前版本仍是 base 时才写入，返回新版本号；否则返回 null。 */
-  commitVersion(v: Omit<Version, 'number'>, base: number): number | null {
+  private treeOf(projectId: string, number: number, html: string): Tree {
+    const rows = this.all('SELECT path, content, image_id FROM version_files WHERE project_id = ? AND number = ? ORDER BY path', projectId, number);
+    if (!rows.length) return singlePage(html);
+    const pick = (key: 'content' | 'image_id') => Object.fromEntries(rows.filter((f) => f[key] !== null).map((f) => [f.path, f[key]]));
+    const tree = readTree({ text: pick('content'), images: pick('image_id') });
+    if (!tree) throw new Error('版本文件损坏');
+    return tree;
+  }
+  /** 只有当前版本仍是 base 时才写入，返回新版本号；否则返回 null。文件和合成结果要一起存，放在 tx 里调用。 */
+  commitVersion(v: Omit<Version, 'number' | 'tree'> & { tree?: Tree }, base: number): number | null {
     const moved = this.run('UPDATE projects SET current_version = ?, title = ? WHERE id = ? AND current_version = ?',
       base + 1, v.plan.title, v.projectId, base);
     if (!moved.changes) return null;
     this.run('INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)', v.projectId, base + 1, v.html, JSON.stringify(v.plan), v.source, v.at);
+    if (v.tree && !sameTree(v.tree, singlePage(v.html))) {
+      const add = (path: string, content: string | null, image: string | null) =>
+        this.run('INSERT INTO version_files VALUES (?, ?, ?, ?, ?)', v.projectId, base + 1, path, content, image);
+      Object.entries(v.tree.text).forEach(([path, content]) => add(path, content, null));
+      Object.entries(v.tree.images).forEach(([path, id]) => add(path, null, id));
+    }
     return base + 1;
   }
 
@@ -215,10 +279,10 @@ export class Store {
   revoke(id: string, token: string) {
     return this.run('DELETE FROM shares WHERE project_id = ? AND token = ?', id, token).changes;
   }
-  sharedVersion(token: string) {
-    const row = this.one(`SELECT v.number, v.html FROM shares s
-      JOIN versions v ON v.project_id = s.project_id AND v.number = s.number WHERE s.token = ?`, token);
-    return isSnapshot(row) ? { number: row.number, html: row.html } : null;
+  sharedVersion(token: string): Snapshot | null {
+    const row = this.one('SELECT project_id, number FROM shares WHERE token = ?', token);
+    const version = row && this.getVersion(row.project_id as string, Number(row.number));
+    return version ? { number: version.number, html: version.html, files: version.tree } : null;
   }
 
   // 每个项目只保留最近一次试跑凭证，不在服务器存未保存的源码草稿。
@@ -234,7 +298,7 @@ export class Store {
 
   addRun(run: Run): void {
     this.run('INSERT INTO runs (id, project_id, owner, stage, touched_at, candidate, detail) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      run.id, run.projectId, run.owner, run.stage, run.touchedAt, run.candidate, detailOf(run));
+      run.id, run.projectId, run.owner, run.stage, run.touchedAt, run.candidate && JSON.stringify(run.candidate), detailOf(run));
   }
   getRun(id: string): Run | null {
     const row = this.one('SELECT * FROM runs WHERE id = ?', id);
@@ -257,7 +321,7 @@ export class Store {
       next.repairError = null;
     }
     this.run('UPDATE runs SET stage = ?, touched_at = ?, candidate = ?, detail = ? WHERE id = ?',
-      next.stage, next.touchedAt, next.candidate, detailOf(next), id);
+      next.stage, next.touchedAt, next.candidate && JSON.stringify(next.candidate), detailOf(next), id);
     return next;
   }
   /** 只报告“还在做”。写代码时一秒一次，不重写整条记录。 */

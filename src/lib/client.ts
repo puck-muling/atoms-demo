@@ -1,3 +1,4 @@
+import { readTree } from './files.ts';
 import {
   MODE_IDS,
   MODEL_IDS,
@@ -52,9 +53,14 @@ export function parseStreamEvent(row: string): StreamEvent | null {
     case 'delta':
       if (typeof parsed.text !== 'string') throw new Error('流式文本事件缺少正文');
       return { t: 'delta', text: parsed.text };
-    case 'html':
-      if (typeof parsed.html !== 'string') throw new Error('流式网页事件缺少 HTML');
-      return { t: 'html', html: parsed.html };
+    case 'candidate': {
+      const c = parsed.candidate;
+      const files = isRecord(c) ? readTree(c.files) : null;
+      if (!isRecord(c) || !files || typeof c.id !== 'string' || typeof c.fingerprint !== 'string' || typeof c.round !== 'number' || typeof c.html !== 'string') {
+        throw new Error('流式成品事件格式不对');
+      }
+      return { t: 'candidate', candidate: { id: c.id, round: c.round, fingerprint: c.fingerprint, html: c.html, files } };
+    }
     case 'model':
       if (!isStepId(parsed.step) || !isModelUse(parsed.use)) throw new Error('模型事件格式不对');
       return { t: 'model', step: parsed.step, use: parsed.use };

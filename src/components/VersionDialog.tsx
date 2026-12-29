@@ -30,7 +30,7 @@ const date = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric'
 export function VersionDialog({ panel, url, base, html, readData, test, settle, onSaved, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [selected, select] = useState<Snapshot>({ number: base, html });
+  const [selected, select] = useState<Omit<Snapshot, 'files'>>({ number: base, html });
   const [data] = useState(readData);
   const [compare, setCompare] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);

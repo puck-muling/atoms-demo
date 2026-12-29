@@ -9,5 +9,5 @@ export const POST = (req: Request, { params }: Ctx) => handle(req, async (who) =
   const { id } = await params;
   const parsed = parseTrialInput(await readJson(req));
   if (!parsed) throw new HttpError(400, '试运行结果的格式不对。');
-  return Response.json(finishTrial(id, who, parsed.runId, parsed.result));
+  return Response.json(finishTrial(id, who, parsed.runId, parsed.mark, parsed.result));
 });

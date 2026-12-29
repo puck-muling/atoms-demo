@@ -9,7 +9,7 @@
     "start": "LOCAL_SECRETS=1 NEXT_TELEMETRY_DISABLED=1 next start -H 127.0.0.1 -p 4310",
     "typecheck": "tsc --noEmit",
     "check:constraints": "node scripts/check-constraints.mjs",
-    "test": "node --conditions=react-server --test tests/unit.test.ts",
+    "test": "node --conditions=react-server --test tests/*.test.ts",
     "test:e2e": "node tests/e2e-mock.mjs",
     "test:limits": "node tests/e2e-limits.mjs",
     "test:data": "node tests/e2e-data.mjs"

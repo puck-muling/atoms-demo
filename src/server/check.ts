@@ -1,5 +1,8 @@
 import 'server-only';
 import vm from 'node:vm';
+import { checkHtml } from '../lib/app-html.ts';
+import { compose } from '../lib/compose.ts';
+import { ENTRY, overLimit, type Tree } from '../lib/files.ts';
 
 /** 只匹配浏览器会按经典脚本执行的 type；module、JSON、模板等都不在其中。 */
 const CLASSIC_JS = /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script[\d.]*|text\/(?:jscript|livescript))$/i;
@@ -60,13 +63,38 @@ export function checkScriptSyntax(html: string): string | null {
     pos = closeEnd < 0 ? closeAt + 8 : closeEnd + 1;
 
     if (!shouldCheck(attrs) || !code.trim()) continue;
-    try {
-      new vm.Script(code);
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : '语法错误';
-      const msg = raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
-      return `生成的脚本有语法错误（${msg}）`;
-    }
+    const wrong = syntaxError(code);
+    if (wrong) return `生成的脚本有语法错误（${wrong}）`;
   }
   return null;
+}
+
+/** 只解析，不执行。返回简短的错误说明。 */
+function syntaxError(code: string, file?: string): string | null {
+  try {
+    new vm.Script(code, { filename: file });
+    return null;
+  } catch (error) {
+    const line = file && error instanceof Error ? /^[^\n]*:(\d+)\n/.exec(error.stack ?? '')?.[1] : undefined;
+    const raw = error instanceof Error ? error.message : '语法错误';
+    return `${raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80)}${line ? `，第 ${line} 行` : ''}`;
+  }
+}
+
+/** 整个项目的检查：上限、引用、脚本语法、合成后的网页。problems 为空才算通过。 */
+export function checkTree(tree: Tree, previous?: { html: string; keepsFeatures: boolean }): { html: string; problems: string[] } {
+  const limit = overLimit(tree);
+  if (limit) return { html: '', problems: [limit] };
+  const { html, problems } = compose(tree);
+  if (!Object.hasOwn(tree.text, ENTRY)) return { html, problems };
+  for (const [path, code] of Object.entries(tree.text)) {
+    if (!path.endsWith('.js')) continue;
+    const wrong = syntaxError(code, path);
+    if (wrong) problems.push(`${path} 有语法错误（${wrong}）`);
+  }
+  const inline = checkScriptSyntax(tree.text[ENTRY]);
+  if (inline) problems.push(inline);
+  const page = checkHtml(html, previous);
+  if (page) problems.push(page);
+  return { html, problems };
 }

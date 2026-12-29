@@ -1,13 +1,14 @@
+import { readTree, type Tree } from './files.ts';
 import { MAX_HTML } from './limits.ts';
 
 export const sources = {
-  create: '首次制作', edit: '对话修改', repair: '自动修复', restore: '恢复历史', manual: '手动编辑',
+  create: '首次制作', edit: '对话修改', repair: '自动修复', restore: '恢复历史', manual: '手动编辑', image: '生成图片',
 };
 export type Source = keyof typeof sources;
 export type Entry = { number: number; source: Source; at: number };
 export type Share = { number: number; token: string };
 export type Catalog = { versions: Entry[]; share: Share | null };
-export type Snapshot = { number: number; html: string };
+export type Snapshot = { number: number; html: string; files: Tree };
 export type Change = { html: string } | { restore: number };
 export type Command =
   | { action: 'prepare'; base: number; change: Change }
@@ -25,7 +26,7 @@ export const isShare = (v: unknown): v is Share => record(v) && positive(v.numbe
 export const isCatalog = (v: unknown): v is Catalog => record(v) && Array.isArray(v.versions)
   && v.versions.every(isEntry) && (v.share === null || isShare(v.share));
 export const isSnapshot = (v: unknown): v is Snapshot =>
-  record(v) && positive(v.number) && typeof v.html === 'string' && v.html.length <= MAX_HTML;
+  record(v) && positive(v.number) && typeof v.html === 'string' && v.html.length <= MAX_HTML && readTree(v.files) !== null;
 export const isTicket = (v: unknown): v is { ticket: string } => record(v) && validToken(v.ticket);
 
 export function parseCommand(v: unknown): Command | null {

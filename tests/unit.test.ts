@@ -11,6 +11,7 @@ import { checkConstraints } from '../scripts/check-constraints.mjs';
 import { checkHtml, splitReply } from '../src/lib/app-html.ts';
 import { dataBytes, readAppData } from '../src/lib/app-data.ts';
 import { keepData, type KeeperState } from '../src/lib/data-keeper.ts';
+import { singlePage } from '../src/lib/files.ts';
 import { fileName, standalone } from '../src/lib/download.ts';
 import { buildSrcDoc, readFrameMessage } from '../src/lib/sandbox.ts';
 import { parseStreamEvent } from '../src/lib/client.ts';
@@ -25,11 +26,13 @@ import { Cancelled, streamChat } from '../src/server/models.ts';
 import { parsePlan } from '../src/server/plan.ts';
 import { codeMessages, repairMessages } from '../src/server/prompts.ts';
 import { Quota, type Who } from '../src/server/quota.ts';
-import { ownerOf, store, Store } from '../src/server/store.ts';
+import { newCandidate, ownerOf, store, Store } from '../src/server/store.ts';
 import { isCatalog, isSnapshot, isShare, isTicket, parseCommand } from '../src/lib/versions.ts';
 import { changeVersion, readVersions } from '../src/server/versions.ts';
 import { identify, networkOf } from '../src/server/visitor.ts';
 
+/** 现在等试运行的那一份。 */
+const markOf = (runId: string) => store().getRun(runId)?.candidate ?? { id: '没有', round: 0, fingerprint: '' };
 const HTML = '<!DOCTYPE html>\n<html><head></head><body><p>好</p></body></html>';
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
 
@@ -425,7 +428,7 @@ test('A2：清理过期项目前先把过期任务标成中断，真正在做的
     id, projectId, owner: 'o', prompt: 'p', mode: 'standard', stage, kind: null, reply: '', suggestions: [],
     baseVersion: 0, retryOf: null, plan: null, note: '', models: {}, timings: {}, usage: [], failedStep: null,
     error: null, resultVersion: null, retriesLeft: 3, messageId: 1, answers: null, charged: false,
-    usedDeepseek: false, failure: null, candidate: stage === 'repairing' ? '<html></html>' : null,
+    usedDeepseek: false, failure: null, candidate: stage === 'repairing' ? newCandidate(1, HTML, singlePage(HTML)) : null,
     repaired: stage === 'repairing', repairStarted: false, repairKind: null, repairError: null,
     stageAt: touchedAt, touchedAt,
   });
@@ -678,9 +681,9 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       await runPlan(p1, who, { runId: r1, mode: 'standard' }, () => {}, new AbortController().signal);
       await runCode(p1, who, r1, () => {}, new AbortController().signal);
       const quotaBeforeRepair = holder.__quota.status(who);
-      const afterFirstFail = finishTrial(p1, who, r1, { ok: false, kind: 'runtime', error: secretErr });
+      const afterFirstFail = finishTrial(p1, who, r1, markOf(r1), { ok: false, kind: 'runtime', error: secretErr });
       assert.equal(afterFirstFail.runs[0].stage, 'repairing');
-      assert.equal(finishTrial(p1, who, r1, { ok: false, kind: 'runtime', error: 'again' }).runs[0].stage, 'repairing');
+      assert.equal(finishTrial(p1, who, r1, markOf(r1), { ok: false, kind: 'runtime', error: 'again' }).runs[0].stage, 'repairing');
       assert.ok(holder.__store.getRun(r1)!.candidate);
       assert.ok(holder.__store.getRun(r1)!.repairError!.length <= 300);
 
@@ -690,7 +693,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       assert.deepEqual(holder.__quota.status(who), quotaBeforeRepair, '自动修复不扣消息和制作次数');
       await assert.rejects(() => runRepair(p1, who, r1, () => {}, new AbortController().signal), /不需要自动修复/);
 
-      const doneView = finishTrial(p1, who, r1, { ok: true });
+      const doneView = finishTrial(p1, who, r1, markOf(r1), { ok: true });
       assert.equal(doneView.currentVersion, 1);
       assert.equal(doneView.runs[0].stage, 'done');
       assert.equal(holder.__store.getRun(r1)!.candidate, null);
@@ -702,11 +705,11 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       const r2 = crypto.randomUUID();
       await runPlan(p1, who, { runId: r2, prompt: '改一改', mode: 'standard' }, () => {}, new AbortController().signal);
       await runCode(p1, who, r2, () => {}, new AbortController().signal);
-      assert.equal(finishTrial(p1, who, r2, { ok: false, kind: 'blank', error: '空白' }).runs.at(-1)!.stage, 'repairing');
+      assert.equal(finishTrial(p1, who, r2, markOf(r2), { ok: false, kind: 'blank', error: '空白' }).runs.at(-1)!.stage, 'repairing');
       await runRepair(p1, who, r2, () => {}, new AbortController().signal);
       assert.equal(holder.__store.getRun(r2)!.models.repair?.model, 'deepseek-flash');
       assert.equal(holder.__store.getRun(r2)!.usedDeepseek, true);
-      const failTwice = finishTrial(p1, who, r2, { ok: false, kind: 'runtime', error: secretErr });
+      const failTwice = finishTrial(p1, who, r2, markOf(r2), { ok: false, kind: 'runtime', error: secretErr });
       assert.equal(failTwice.currentVersion, 1, '旧版本不动');
       assert.equal(failTwice.runs.at(-1)!.stage, 'failed');
       assert.equal(holder.__store.getRun(r2)!.candidate, null);
@@ -715,7 +718,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       const rStuck = crypto.randomUUID();
       await runPlan(p1, who, { runId: rStuck, prompt: '再改', mode: 'standard' }, () => {}, new AbortController().signal);
       await runCode(p1, who, rStuck, () => {}, new AbortController().signal);
-      const stuckRes = finishTrial(p1, who, rStuck, { ok: false, kind: 'stuck', error: '卡死' });
+      const stuckRes = finishTrial(p1, who, rStuck, markOf(rStuck), { ok: false, kind: 'stuck', error: '卡死' });
       assert.equal(stuckRes.runs.at(-1)!.stage, 'failed');
 
       // 4. 修的时候断开 -> interrupted，候选清掉
@@ -723,7 +726,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       const rAbort = crypto.randomUUID();
       await runPlan(p1, who, { runId: rAbort, prompt: '改颜色', mode: 'standard' }, () => {}, new AbortController().signal);
       await runCode(p1, who, rAbort, () => {}, new AbortController().signal);
-      finishTrial(p1, who, rAbort, { ok: false, kind: 'dead-buttons', error: '没反应' });
+      finishTrial(p1, who, rAbort, markOf(rAbort), { ok: false, kind: 'dead-buttons', error: '没反应' });
       const ac = new AbortController();
       setTimeout(() => ac.abort(), 40);
       await runRepair(p1, who, rAbort, () => {}, ac.signal);
@@ -735,7 +738,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       const rRestart = crypto.randomUUID();
       await runPlan(p1, who, { runId: rRestart, prompt: '再试试', mode: 'standard' }, () => {}, new AbortController().signal);
       await runCode(p1, who, rRestart, () => {}, new AbortController().signal);
-      finishTrial(p1, who, rRestart, { ok: false, kind: 'runtime', error: '秘密错误2' });
+      finishTrial(p1, who, rRestart, markOf(rRestart), { ok: false, kind: 'runtime', error: '秘密错误2' });
       assert.equal(holder.__store.getRun(rRestart)!.stage, 'repairing');
       holder.__store.close();
       delete (holder as { __store?: Store }).__store;
@@ -761,13 +764,15 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
 });
 
 test('边界校验：trial 上报与 NDJSON 流式事件拒绝畸形输入', () => {
-  assert.deepEqual(parseTrialInput({ runId: ' r1 ', ok: true }), { runId: 'r1', result: { ok: true } });
-  assert.deepEqual(parseTrialInput({ runId: 'r2', ok: false, kind: 'runtime', error: '' }), {
-    runId: 'r2', result: { ok: false, kind: 'runtime', error: '试运行没有通过。' },
+  const MARK = { id: 'c1', round: 1, fingerprint: 'f' };
+  assert.deepEqual(parseTrialInput({ runId: ' r1 ', candidate: MARK, ok: true }), { runId: 'r1', mark: MARK, result: { ok: true } });
+  assert.deepEqual(parseTrialInput({ runId: 'r2', candidate: MARK, ok: false, kind: 'runtime', error: '' }), {
+    runId: 'r2', mark: MARK, result: { ok: false, kind: 'runtime', error: '试运行没有通过。' },
   });
-  assert.equal(parseTrialInput({ ok: true }), null);
-  assert.equal(parseTrialInput({ runId: '  ', ok: true }), null);
-  assert.equal(parseTrialInput({ runId: 'r3', ok: false, kind: 'unknown-kind' }), null);
+  assert.equal(parseTrialInput({ candidate: MARK, ok: true }), null);
+  assert.equal(parseTrialInput({ runId: '  ', candidate: MARK, ok: true }), null);
+  assert.equal(parseTrialInput({ runId: 'r3', candidate: MARK, ok: false, kind: 'unknown-kind' }), null);
+  for (const candidate of [undefined, null, 'c1', { id: 'c1' }, { ...MARK, round: '1' }]) assert.equal(parseTrialInput({ runId: 'r4', candidate, ok: true }), null);
   assert.equal(parseTrialInput(['not-an-object']), null);
 
   assert.equal(parseStreamEvent('   '), null);
@@ -865,7 +870,7 @@ test('第三版：版本冲突、试运行凭证绑定、历史数据保留、�
     assert.throws(() => changeVersion(id, who, { ...save, change: { html: HTML + ' ' } }), /失效/);
     assert.deepEqual(changeVersion(id, who, save), { number: 2, title: '工具' });
     assert.throws(() => changeVersion(id, who, save), /版本已变化/);
-    assert.deepEqual(db.sharedVersion(share.token), { number: 1, html: HTML });
+    assert.deepEqual(db.sharedVersion(share.token), { number: 1, html: HTML, files: singlePage(HTML) });
     assert.throws(() => changeVersion(id, who, { action: 'share', base: 2 }), /先撤销/);
     const restore = { ...input, base: 2, change: { restore: 1 } };
     const check = changeVersion(id, who, restore);
@@ -874,7 +879,7 @@ test('第三版：版本冲突、试运行凭证绑定、历史数据保留、�
     changeVersion(id, who, { ...restore, action: 'save', ok: true, ticket: check.ticket });
     assert.deepEqual(db.versionList(id).map((row) => row.source), ['restore', 'manual', 'create']);
     assert.deepEqual(db.getData(id), before);
-    assert.deepEqual(readVersions(id, who, '3'), { number: 3, html: HTML });
+    assert.deepEqual(readVersions(id, who, '3'), { number: 3, html: HTML, files: singlePage(HTML) });
     assert.throws(() => changeVersion(id, other, { action: 'revoke', token: share.token }), /找不到/);
     changeVersion(id, who, { action: 'revoke', token: share.token });
     assert.equal(db.sharedVersion(share.token), null);

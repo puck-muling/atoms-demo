@@ -1,3 +1,5 @@
+import type { Tree } from './files.ts';
+
 export const MODE_IDS = ['standard', 'deep', 'fast'] as const;
 export type ModeId = (typeof MODE_IDS)[number];
 export const MODEL_IDS = ['minimax-m3', 'minimax-m4', 'deepseek-flash'] as const;
@@ -83,7 +85,9 @@ export type ProjectView = {
   id: string;
   title: string;
   currentVersion: number;
+  /** 合成好的网页。只有图片的版本是空的，还没有版本是 null。 */
   html: string | null;
+  files: Tree | null;
   saved: SavedData;
   runs: RunView[];
 };
@@ -95,7 +99,11 @@ export type StreamEvent =
   | { t: 'model'; step: StepId; use: ModelUse }
   | { t: 'thinking' }
   | { t: 'delta'; text: string }
-  | { t: 'html'; html: string };
+  | { t: 'candidate'; candidate: CandidateView };
+
+/** 交给页面试运行的一份成品。 */
+export type CandidateMark = { id: string; round: number; fingerprint: string };
+export type CandidateView = CandidateMark & { html: string; files: Tree };
 
 /** 试运行没通过的几种情况。日志里只记这个，不记报错原文。 */
 export const TRIAL_FAILURES = ['runtime', 'blank', 'dead-buttons', 'stuck'] as const;

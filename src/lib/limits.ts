@@ -11,6 +11,15 @@ export const MAX_EDITABLE_HTML = 60_000;
 /** 模型写出的网页超过这个长度，不保存。 */
 export const MAX_HTML = 120_000;
 
+/** 一个项目最多几个文件、一个文件最多多少字、所有代码合起来最多多少字。 */
+export const MAX_FILES = 40;
+export const MAX_FILE_CHARS = 60_000;
+export const MAX_SOURCE = 110_000;
+/** 一张图片最多多少字节、多少像素。下载的单个文件连图片最多多少字节。 */
+export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+export const MAX_IMAGE_PIXELS = 20_000_000;
+export const MAX_DOWNLOAD = 24 * 1024 * 1024;
+
 /** 小工具自己的数据上限，按 UTF-8 字节算，一个汉字 3 字节。 */
 export const MAX_APP_DATA = 200 * 1024;
 /** 普通接口最多收多少字节。 */
