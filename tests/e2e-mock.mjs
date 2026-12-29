@@ -523,11 +523,20 @@ await Promise.all([
     await settle(page, 2);
     assert.equal(await page.$('.stale'), null, '做好后提示消失');
     assert.deepEqual(await text(page, '.version'), ['版本 2']);
+    // 在这个项目里换过模式，新建时仍从默认的标准开始。
+    await see(page, '聊天');
+    await pickMode(page, '深度思考');
     await page.click('.new');
     await page.waitForFunction(() => location.pathname === '/' && document.activeElement === document.querySelector('.composer textarea'), { timeout: 10_000 });
     assert.equal(asked.length, 1, '没在做时不用问');
     await page.waitForSelector('.projects li');
     assert.match((await text(page, '.projects li'))[0], /版本 2/, '原来的项目还在');
+    await checkModes(page);
+    for (const [name, model] of [['极速', /DeepSeek Flash/], ['深度思考', /MiniMax M4/], ['标准', /MiniMax M3/]]) {
+      await pickMode(page, name);
+      await page.waitForFunction((n) => document.querySelector('.modes input:checked').parentElement.textContent === n, { timeout: 3000 }, name);
+      assert.match((await text(page, '.composer-note'))[0], model);
+    }
   }),
   scene('生图没成：说清原因，不自动重发，上一版还能用', async (page) => {
     await startFromHome(page, base, make('正常'));

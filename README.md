@@ -32,9 +32,9 @@ npm start        # http://127.0.0.1:4310，只监听本机
 
 ```bash
 cp keys.env.example keys.env && chmod 600 keys.env    # 自己填密钥，不要提交
-export APP_VERSION=v2 SITE_ADDRESS=example.com
+export APP_VERSION=v4 SITE_ADDRESS=example.com
 docker compose up -d --build
-curl https://example.com/api/health                   # {"ok":true,"version":"v2"}
+curl https://example.com/api/health                   # {"ok":true,"version":"v4"}
 ```
 
 Caddy 会自动申请 HTTPS 证书。更新时换一个新的 `APP_VERSION` 再执行一次；退回旧版本时换回旧的版本号，执行 `docker compose up -d --no-build`。更新前先备份数据卷；要复制数据库文件时，先停服务再复制。

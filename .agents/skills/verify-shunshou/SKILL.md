@@ -61,7 +61,7 @@ description: 顺手（shunshou）Web 应用的用户视角验收指南。修改�
 - **真实路径要求**：除假模型隔离外部付费 LLM 外，页面交互、隔离框沙箱、SQLite 事务与 Cookie 鉴权一律走真实代码链路，不跳过鉴权或直改数据库凑通过。
 - **截图留存**：通过 `SHOTS=<绝对目录>` 触发截图落盘（目录建议放在本次审核或会话临时目录，不散落进源码目录）：
   ```bash
-  SHOTS=/Users/zhuangxiji/.mirasim/agent-accounts/antigravity/antigravity-mxmrhvsf/.gemini/antigravity-cli/brain/e71e6151-a38f-4c96-8bb6-a67b8e45d9ce/scratch/verify-shots node tests/e2e-mock.mjs 主流程
+  SHOTS=<绝对目录> node tests/e2e-mock.mjs 主流程
   ```
 - **日志与状态核验**：终端须保留退出码及场景汇总（`共 N，没过 0`）；涉及数据持久化与下载的用例须校验真实写入内容（如 `GET /api/projects/:id/data` 返回与 `计数器.html` 内容不含隔离代码）。
 

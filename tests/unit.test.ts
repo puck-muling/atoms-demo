@@ -584,7 +584,7 @@ test('A7：checkScriptSyntax 跳过 JSON、模板、module 与注释，只解析
   assert.equal(checkScriptSyntax('<!DOCTYPE html><html><body><script type="text/html"><p>{{y}}</p></script></body></html>'), null);
   assert.equal(checkScriptSyntax('<!DOCTYPE html><html><body><script type="module">import x from "./x.js"; export default x;</script></body></html>'), null);
   assert.equal(checkScriptSyntax('<!DOCTYPE html><html><body><!-- <script>let a = ;</script> --><script data-x="a>b">let a = 1;</script></body></html>'), null);
-  const sample = readFileSync('/Users/zhuangxiji/Desktop/CC/审核/笔试项目/v2测试材料/五句话/记账.html', 'utf8');
+  const sample = readFileSync(new URL('../src/components/light/tools/ledger.html', import.meta.url), 'utf8');
   assert.equal(checkScriptSyntax(sample), null);
 });
 
