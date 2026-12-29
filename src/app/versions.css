@@ -2,7 +2,6 @@
 .top .version { display:inline-flex; align-items:center; gap:6px; min-height:34px; }
 .version::after { content:""; width:6px; height:6px; margin-bottom:3px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
 .version:hover { background:#dfe5f0; }
-.share-open { flex:none; }
 .fullscreen { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-width:38px; }
 .full-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 .work[data-expanded=true] .output { position:fixed; inset:0; z-index:20; display:flex; margin:0; background:var(--paper); border:0; border-radius:0; }
@@ -54,7 +53,7 @@
 .shared .logo { color:var(--ink); font-weight:600; font-size:16px; }
 .shared p { place-self:center; }
 @media (max-width:820px) {
-  .share-open { margin-left:auto; min-height:34px; padding:4px 10px; }
+  .acts .quiet { min-height:34px; padding:4px 10px; }
   .version-dialog:not(.share) { width:100%; height:100dvh; border:none; border-radius:0; }
   .version-dialog header { padding:8px 12px 8px 16px; }
   .version-dialog footer, .decision { padding:12px 14px max(14px,env(safe-area-inset-bottom)); flex-wrap:wrap; gap:8px; }

@@ -58,6 +58,11 @@ const checkModes = async (page) => {
   assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.textContent)), ['极速', '标准', '深度思考']);
   assert.equal(await page.$eval('.modes input:checked', (i) => i.parentElement.textContent), '标准', '默认仍是标准');
 };
+/** 写代码时会自动切到代码，点回预览看。 */
+const openPreview = async (page) => {
+  await page.evaluate(() => [...document.querySelectorAll('.tab')].find((b) => b.innerText === '预览').click());
+  await new Promise((r) => setTimeout(r, 200));
+};
 const make = (s) => `做一个计数器 场景:${s}`;
 /** 先做好一个能用的版本并点两下，再用某个场景改坏它，确认旧版本和数据都没动。 */
 async function breakIt(page, s, reason, timeout) {
@@ -488,6 +493,41 @@ await Promise.all([
     await page.waitForFunction(() => document.querySelector('.version').textContent === '版本 3', { timeout: 8000 });
     await see(page, '预览');
     await see1(page);
+    // 接着做网页时，图还摆着，上面要写明这是旧的。
+    await edit(page, '用这张图做个网页 场景:慢');
+    await page.waitForSelector('.stale', { timeout: 15_000 });
+    await openPreview(page);
+    assert.match((await text(page, '.stale'))[0], /正在做新版.*还是版本 3/);
+    const [note, album] = await page.evaluate(() => ['.stale', '.album'].map((s) => document.querySelector(s).getBoundingClientRect()).map((r) => ({ top: r.top, bottom: r.bottom, height: r.height })));
+    assert.ok(note.height > 20 && note.bottom <= album.top + 1, '提示不能被图盖住');
+    await shot(page, '看图时做新版');
+    await settle(page, 3);
+    assert.equal(await page.$('.stale'), null);
+  }),
+  scene('接着改：预览写明还是旧版；新建先问一句，回首页直接能写', async (page) => {
+    await startFromHome(page, base, make('正常'));
+    await settle(page, 1);
+    assert.equal(await page.$('.stale'), null);
+    await edit(page, '改一下 场景:慢');
+    await page.waitForSelector('.stale', { timeout: 15_000 });
+    await openPreview(page);
+    assert.match((await text(page, '.stale'))[0], /正在做新版，做好会自动换上。现在看到的还是版本 1/);
+    await shot(page, '做新版时的预览');
+    const asked = [];
+    page.on('dialog', (d) => { asked.push(d.message()); void d.dismiss(); });
+    const { pathname } = new URL(page.url());
+    await page.click('.new');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.match(asked[0] ?? '', /还没做完.*仍然新建吗/);
+    assert.equal(new URL(page.url()).pathname, pathname, '取消后留在原页');
+    await settle(page, 2);
+    assert.equal(await page.$('.stale'), null, '做好后提示消失');
+    assert.deepEqual(await text(page, '.version'), ['版本 2']);
+    await page.click('.new');
+    await page.waitForFunction(() => location.pathname === '/' && document.activeElement === document.querySelector('.composer textarea'), { timeout: 10_000 });
+    assert.equal(asked.length, 1, '没在做时不用问');
+    await page.waitForSelector('.projects li');
+    assert.match((await text(page, '.projects li'))[0], /版本 2/, '原来的项目还在');
   }),
   scene('生图没成：说清原因，不自动重发，上一版还能用', async (page) => {
     await startFromHome(page, base, make('正常'));

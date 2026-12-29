@@ -106,6 +106,9 @@ export function Home({ demos }: { demos: string[] }) {
     light.current?.tempo(mode);
   }, [mode]);
 
+  // 从工作区点“新建”过来，直接就能写。
+  useEffect(() => { if (window.location.hash === '#new') input.current?.focus(); }, []);
+
   const some = projects.length > 0;
   useEffect(() => { light.current?.side(); }, [some]);
 

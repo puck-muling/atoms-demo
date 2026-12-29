@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileToShow, folders, marksOf } from '../src/components/work-files.ts';
+import { staleNote } from '../src/components/workspace-view.ts';
 import { isStep } from '../src/lib/steps.ts';
 import type { Step } from '../src/lib/types.ts';
 
@@ -31,6 +32,14 @@ test('该看哪个文件：点过的优先，再是正在写的、最后动过�
   assert.equal(fileToShow(tree, [step({})], 'assets/p.jpg'), 'assets/p.jpg');
   assert.equal(fileToShow(tree, [step({})], '删掉了.js'), 'a.js');
   assert.equal(fileToShow({ text: {}, images: { 'assets/p.jpg': 'x' } }, [], null), 'assets/p.jpg');
+});
+
+test('预览提示：只有正在做新版或画图、又有旧版可看时才说', () => {
+  assert.match(staleNote('build', true, 1) ?? '', /正在做新版.*还是版本 1/);
+  assert.match(staleNote('image', true, 3) ?? '', /正在画图.*还是版本 3/);
+  for (const kind of ['answer', 'ask', null, undefined] as const) assert.equal(staleNote(kind, true, 1), null);
+  assert.equal(staleNote('build', false, 1), null, '不忙');
+  assert.equal(staleNote('build', true, 0), null, '还没有旧版');
 });
 
 test('步骤从数据库和网络进来都要校验', () => {

@@ -1,6 +1,6 @@
 'use client';
 
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import type { KeeperState } from '@/lib/data-keeper';
 import { MAX_APP_DATA } from '@/lib/limits';
 import { SANDBOX } from '@/lib/sandbox';
@@ -33,7 +33,7 @@ const DATA_TEXT: Record<Exclude<KeeperState, 'saved'>, string> = {
   replaced: '这个小工具在别的标签页里改过，已经换成最新的数据。你在这里刚改的那一下没有存上，请再改一次。',
 };
 
-export function Preview({ live, trial, phone, error, onDismiss, dataState, onDismissData, emptyText, busy, ...hooks }: {
+export function Preview({ live, trial, phone, error, onDismiss, dataState, onDismissData, emptyText, busy, stale, album, ...hooks }: {
   live: Frame | null;
   trial: Frame | null;
   phone: boolean;
@@ -43,9 +43,14 @@ export function Preview({ live, trial, phone, error, onDismiss, dataState, onDis
   onDismissData: () => void;
   emptyText: string;
   busy: boolean;
+  /** 正在做新版时，说明眼前的还是旧内容。 */
+  stale: string | null;
+  /** 要看图时盖在小工具上面。 */
+  album: ReactNode;
 } & FrameHooks) {
   return (
     <div className="preview">
+      {stale && (live || album) && <p className="stale" role="status">{stale}</p>}
       {error && (
         <div className="strip bad" role="alert">
           <p>小工具运行时报错：{error}</p>
@@ -68,6 +73,7 @@ export function Preview({ live, trial, phone, error, onDismiss, dataState, onDis
           </div>
         ))}
         {live && trial && <div className="veil" role="status">正在试运行新版本</div>}
+        {album}
       </div>
     </div>
   );

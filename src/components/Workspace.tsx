@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react';
 import { splitReply } from '@/lib/app-html';
 import { copyTree, emptyTree, ENTRY, type Tree } from '@/lib/files';
 import { get, post, RequestError, stream } from '@/lib/client';
@@ -21,7 +21,7 @@ import { RunCard, type Live } from './RunCard';
 import { useAllowance } from './useAllowance';
 import { usePreview } from './usePreview';
 import { fileToShow, marksOf } from './work-files';
-import { workspaceView, type OutputTab, type WorkspaceTab } from './workspace-view';
+import { staleNote, workspaceView, type OutputTab, type WorkspaceTab } from './workspace-view';
 
 const compact = () => window.matchMedia('(max-width: 820px)');
 function subscribeLayout(update: () => void) {
@@ -346,6 +346,10 @@ export function Workspace({ id }: { id: string }) {
     // 等聊天显示出来再放光标，手机上它原本是藏着的。
     requestAnimationFrame(() => input.current?.focus());
   };
+  // 离开这一页，正在写的代码会停下，先问一句。画图和别的窗口在做的不受影响。
+  const leave = (event: MouseEvent) => {
+    if (running && latest?.kind !== 'image' && !window.confirm('这次还没做完，现在离开会停下来，回来后要点重试。仍然新建吗？')) event.preventDefault();
+  };
   const save = async () => { if (project?.html) download(project.title, await shelf.fill(project.html)); };
 
   return (
@@ -359,8 +363,11 @@ export function Workspace({ id }: { id: string }) {
         {!!project?.currentVersion && <button type="button" className="version" title="查看版本历史"
           aria-label={'版本历史，当前版本 ' + project.currentVersion} onClick={() => setPanel('history')} disabled={busy}>版本 {project.currentVersion}</button>}
         <p className="keep-note">自动保存，{KEEP_DAYS} 天没打开的可能被清掉</p>
-        {!!project?.currentVersion && <button type="button" className="quiet share-open" disabled={busy}
-          onClick={() => setPanel('share')}>分享</button>}
+        <div className="acts">
+          {!!project?.currentVersion && <button type="button" className="quiet share-open" disabled={busy}
+            onClick={() => setPanel('share')}>分享</button>}
+          <Link className="quiet new" href="/#new" title="另做一个，不改现在这个" onClick={leave}>新建</Link>
+        </div>
       </header>
 
       <section className="chat" id="chat" role={narrow ? "tabpanel" : undefined} aria-label="聊天" inert={narrow && !chatOpen}>
@@ -467,10 +474,11 @@ export function Workspace({ id }: { id: string }) {
               loaded={preview.loaded}
               busy={waiting}
               emptyText={emptyText}
+              stale={staleNote(latest?.kind, busy, project?.currentVersion ?? 0)}
+              album={pictured && !(busy && latest?.kind === 'image') && (
+                <div className="album"><Pictures images={Object.keys(recent).length ? recent : album} shelf={shelf} /></div>
+              )}
             />
-            {pictured && !(busy && latest?.kind === 'image') && (
-              <div className="album"><Pictures images={Object.keys(recent).length ? recent : album} shelf={shelf} /></div>
-            )}
           </div>
           {/* 切换时保留预览的运行状态和滚动位置。 */}
           <div id="code" role="tabpanel" aria-label="代码" className="pane over" hidden={tab !== 'code'}>
