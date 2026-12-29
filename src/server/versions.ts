@@ -1,9 +1,9 @@
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkHtml } from '../lib/app-html.ts';
+import { copyTree, ENTRY, sameTree } from '../lib/files.ts';
 import { TRIAL_MS } from '../lib/limits.ts';
 import { positive, type Command, type Catalog, type Snapshot } from '../lib/versions.ts';
-import { checkScriptSyntax } from './check.ts';
+import { checkTree } from './check.ts';
 import { HttpError } from './errors.ts';
 import { projectOf } from './harness.ts';
 import type { Who } from './quota.ts';
@@ -45,15 +45,23 @@ export function changeVersion(id: string, who: Who, cmd: Command) {
     const change = cmd.change;
     const original = db.getVersion(id, 'restore' in change ? change.restore : base);
     if (!original) throw new HttpError(404, '找不到这个版本。');
-    const html = 'html' in change ? change.html : original.html;
-    if ('html' in change && html === original.html) throw new HttpError(400, '还没有改动。');
+    const tree = copyTree(original.tree);
+    if ('files' in change) {
+      // 只能改已有的文件，不能借这里新建。
+      if (Object.keys(change.files).some((path) => !Object.hasOwn(tree.text, path))) throw new HttpError(400, '没有这个文件，请刷新后再改。');
+      Object.assign(tree.text, change.files);
+      if (sameTree(tree, original.tree)) throw new HttpError(400, '还没有改动。');
+    }
+    // 只有图片的版本没有网页，不用检查和试运行。
+    const paged = Object.hasOwn(tree.text, ENTRY);
     const fingerprint = createHash('sha256').update(JSON.stringify([base, change])).digest('hex');
     const now = Date.now();
     if (cmd.action === 'prepare') {
-      const problem = checkHtml(html) ?? checkScriptSyntax(html);
-      if (problem) throw new HttpError(400, problem);
+      // 恢复的旧版本当时已经检查过，照原样用。
+      const { problems } = 'files' in change ? checkTree(tree) : { problems: [] };
+      if (problems.length) throw new HttpError(400, problems.join('\n'));
       const ticket = randomUUID();
-      db.prepareTrial(id, ticket, fingerprint, now);
+      db.prepareTrial(id, ticket, fingerprint, paged ? now : now - TRIAL_MS);
       return { ticket };
     }
     if (!db.consumeTrial(id, cmd.ticket, fingerprint, now - 15 * 60_000, now - TRIAL_MS)) {
@@ -61,7 +69,7 @@ export function changeVersion(id: string, who: Who, cmd: Command) {
     }
     const source = 'restore' in change ? 'restore' : 'manual';
     const number = db.commitVersion({
-      projectId: id, html, tree: 'restore' in change ? original.tree : undefined, plan: original.plan, source, at: now,
+      projectId: id, html: 'files' in change ? checkTree(tree).html : original.html, tree, plan: original.plan, source, at: now,
     }, base);
     if (!number) throw new HttpError(409, '版本已更新，请刷新后查看。');
     db.openedNow(id);

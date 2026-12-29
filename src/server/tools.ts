@@ -158,6 +158,7 @@ export async function useTool(desk: Desk, call: ToolCall, started?: Step): Promi
       const content = before.replace(old, () => fresh);
       const limit = put(desk, path, content);
       if (limit) return fail(desk, s, `${limit}没有改。`);
+      desk.emit({ t: 'file', step: s.id, path, at: 0, text: content });
       endStep(desk, s, { target: path, ...lineChange(before, content) });
       return ok(`改好了 ${path}。`);
     }

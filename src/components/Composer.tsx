@@ -14,6 +14,8 @@ export function Composer(props: {
   onMode: (mode: ModeId) => void;
   onSubmit: () => void;
   busy: boolean;
+  /** 有任务正在做：现在改的模式从下一句开始用。 */
+  pending?: boolean;
   label: string;
   placeholder: string;
   action: string;
@@ -31,6 +33,7 @@ export function Composer(props: {
   const group = useId();
   const ready = !busy && !silent && value.trim().length > 0;
   const current = modeOf(mode);
+  const room = MAX_PROMPT - value.length;
 
   return (
     <form
@@ -80,8 +83,11 @@ export function Composer(props: {
       <p className="composer-note" aria-live="polite">
         {notice
           ? <strong>{notice}</strong>
+          : props.pending ? '可以先写下一句，模式从下一句开始用'
           : chatOnly ? `由 ${MODEL_LABEL[current.model]} 来答` : <>由 {MODEL_LABEL[current.model]} 来做，<em>{current.time}</em></>}
-        {allowance && !silent && !chatOnly && <span className="left">今天还能做 {allowance.builds} 次</span>}
+        {allowance && !silent && !chatOnly && !props.pending && <span className="left">今天还能做 {allowance.builds} 次</span>}
+        {room <= 100 && <span className="left">{room > 0 ? `还能写 ${room} 个字` : `最多写 ${MAX_PROMPT} 个字，已经写满`}</span>}
+        <span className="keys">Shift + Enter 换行</span>
         {chatOnly && <span className="closed">制作次数{TOMORROW}。今天还能发 {allowance.messages} 条消息。</span>}
         {silent && <span className="closed">消息次数{TOMORROW}。</span>}
         {fastClosed && <span className="closed">极速今天的次数用完了，{TOMORROW}。</span>}

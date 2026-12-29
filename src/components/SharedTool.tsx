@@ -5,6 +5,7 @@ import { post } from '@/lib/client';
 import { sharedShelf, type Shelf } from '@/lib/pictures';
 import { isSnapshot, type Snapshot } from '@/lib/versions';
 import { Logo } from './Logo';
+import { Pictures } from './Pictures';
 import { Sample } from './Sample';
 
 export function SharedTool() {
@@ -41,7 +42,7 @@ export function SharedTool() {
   return (
     <main className="shared">
       <header><Logo />{item && <span>版本 {item.number} · 只读试用，刷新后重置</span>}</header>
-      {item && shelf ? <Sample shelf={shelf} html={item.html} title="分享的小工具" /> : <p role="status">{notice}</p>}
+      {item && shelf ? !item.html ? <Pictures images={item.files.images} shelf={shelf} /> : <Sample shelf={shelf} html={item.html} title="分享的小工具" /> : <p role="status">{notice}</p>}
     </main>
   );
 }

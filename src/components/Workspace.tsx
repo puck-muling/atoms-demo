@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { splitReply } from '@/lib/app-html';
-import { singlePage } from '@/lib/files';
+import { copyTree, emptyTree, ENTRY, type Tree } from '@/lib/files';
 import { get, post, RequestError, stream } from '@/lib/client';
 import { download } from '@/lib/download';
 import { KEEP_DAYS } from '@/lib/limits';
@@ -13,11 +13,14 @@ import type { CandidateView, ModeId, ProjectView, RunView, StepId, StreamEvent }
 import { VersionDialog, type Panel } from './VersionDialog';
 import { CodeView } from './CodeView';
 import { Composer } from './Composer';
-import { Logo } from './Logo';
+import { FileTree } from './FileTree';
+import { Mark } from './Logo';
+import { Pictures } from './Pictures';
 import { Preview } from './Preview';
 import { RunCard, type Live } from './RunCard';
 import { useAllowance } from './useAllowance';
 import { usePreview } from './usePreview';
+import { fileToShow, marksOf } from './work-files';
 import { workspaceView, type OutputTab, type WorkspaceTab } from './workspace-view';
 
 const compact = () => window.matchMedia('(max-width: 820px)');
@@ -31,7 +34,8 @@ const desktopTabs: WorkspaceTab[] = ['preview', 'code'];
 const mobileTabs: WorkspaceTab[] = ['chat', ...desktopTabs];
 
 type Start = { runId: string; mode: ModeId; prompt?: string; retryOf?: string };
-type Writing = { step: StepId; startedAt: number; thinking: boolean; text: string };
+/** 正在做的这份文件。files 从上一版开始，写到哪个就更新哪个。 */
+type Writing = { step: StepId; startedAt: number; thinking: boolean; text: string; files: Tree; changed: boolean };
 
 const BUSY: RunView['stage'][] = ['queued', 'planning', 'planned', 'coding', 'trial', 'repairing'];
 const POLL_MS = 2000;
@@ -50,6 +54,8 @@ export function Workspace({ id }: { id: string }) {
   const [choice, choose] = useState<OutputTab | null>(null);
   const followChat = useRef(true);
   const picked = useRef(false);
+  const [file, setFile] = useState<string | null>(null);
+  const [pictures, showPictures] = useState<boolean | null>(null);
   const [chatOpen, setChatOpen] = useState(true);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [expanded, expand] = useState(false);
@@ -64,6 +70,9 @@ export function Workspace({ id }: { id: string }) {
   const chat = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const began = useRef(0);
+  const saved$ = useRef<Tree | null>(null);
+  useEffect(() => { saved$.current = project?.files ?? null; }, [project?.files]);
+  const imageUrl = useCallback((image: string) => `${api}/images/${image}`, [api]);
 
   const putRun = useCallback((run: RunView) => {
     setProject((p) => p && {
@@ -82,6 +91,8 @@ export function Workspace({ id }: { id: string }) {
     setNotice(null);
     picked.current = false;
     followChat.current = true;
+    setFile(null);
+    showPictures(null);
 
     // 模型一秒吐很多段，攒到下一帧再画。
     let buffer = null as Writing | null;
@@ -95,7 +106,10 @@ export function Workspace({ id }: { id: string }) {
         putRun(event.run);
       } else if (event.t === 'model') {
         // 换备用模型时从头开始，前一家写了一半的内容不要。
-        buffer = { step: event.step, startedAt: buffer?.step === event.step ? buffer.startedAt : Date.now(), thinking: false, text: '' };
+        buffer = {
+          step: event.step, startedAt: Date.now(), thinking: false, text: '',
+          files: buffer?.files ?? copyTree(saved$.current ?? emptyTree()), changed: buffer?.changed ?? false,
+        };
         setProject((p) => p && {
           ...p,
           runs: p.runs.map((r) => (r.id === start.runId ? { ...r, models: { ...r.models, [event.step]: event.use } } : r)),
@@ -107,9 +121,20 @@ export function Workspace({ id }: { id: string }) {
       } else if (event.t === 'delta' && buffer) {
         buffer.thinking = false;
         buffer.text += event.text;
+        // 有的模型不用工具，直接把整份网页写在回复里。
+        const { html } = splitReply(buffer.text);
+        if (html && buffer.step !== 'plan') buffer = { ...buffer, changed: true, files: { ...buffer.files, text: { ...buffer.files.text, [ENTRY]: html } } };
+        paint();
+      } else if (event.t === 'file' && buffer && event.path) {
+        const before = event.at ? (buffer.files.text[event.path] ?? '').slice(0, event.at) : '';
+        buffer = { ...buffer, changed: true, thinking: false, files: { ...buffer.files, text: { ...buffer.files.text, [event.path]: before + event.text } } };
         paint();
       } else if (event.t === 'step') {
         const { step } = event;
+        if (step.image && buffer) {
+          buffer = { ...buffer, files: { ...buffer.files, images: { ...buffer.files.images, [step.target]: step.image } } };
+          paint();
+        }
         setProject((p) => p && {
           ...p,
           runs: p.runs.map((r) => (r.id !== start.runId ? r : {
@@ -118,6 +143,7 @@ export function Workspace({ id }: { id: string }) {
         });
       } else if (event.t === 'candidate') {
         made = event.candidate;
+        if (buffer) buffer = { ...buffer, files: event.candidate.files };
       }
     };
 
@@ -133,7 +159,7 @@ export function Workspace({ id }: { id: string }) {
       const coded = await stream(`${api}/code`, { runId: start.runId }, on);
       if (coded?.stage === 'done') setProject(await get<ProjectView>(api));
       if (coded?.stage !== 'trial' || !made) return;
-      buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
+      buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: '', files: made.files, changed: true };
       paint();
       let next = await report(made);
       let currentRun = next.runs.find((r) => r.id === start.runId);
@@ -144,7 +170,7 @@ export function Workspace({ id }: { id: string }) {
         const fixed = await stream(`${api}/repair`, { runId: start.runId }, on);
         made = made as CandidateView | null;
         if (fixed?.stage !== 'trial' || !made) return;
-        buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
+        buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: '', files: made.files, changed: true };
         paint();
         next = await report(made);
         currentRun = next.runs.find((r) => r.id === start.runId);
@@ -218,21 +244,34 @@ export function Workspace({ id }: { id: string }) {
   const latest = runs.at(-1);
   const elsewhere = !running && !!latest && BUSY.includes(latest.stage);
   const busy = running || elsewhere;
-  const { code, tab, selected } = workspaceView(
-    latest?.stage, reply?.html ?? '', project?.html ?? null, choice, narrow && chatOpen,
-  );
+  const { tab, selected } = workspaceView(latest?.stage, !!writing?.changed, choice, narrow && chatOpen);
+  // 代码区：正在做时看这次写的，否则看已经保存的。
+  const making = busy && !!writing?.changed;
+  const tree = making ? writing!.files : project?.files ?? null;
+  const steps = latest && (making || latest.stage === 'done') ? latest.steps : [];
+  const marks = marksOf(steps);
+  const path = tree ? fileToShow(tree, steps, file) : ENTRY;
+  const code = tree?.text[path] ?? '';
+  const writingNow = making && marks[path] === '在写';
+  const lines = code ? code.split('\n').length : 0;
+  // 只有图片的项目，或者刚画完图，右边直接看图。
+  const album = project?.files?.images ?? {};
+  const onlyPictures = project?.html === '';
+  const fresh = latest?.kind === 'image' && latest.stage === 'done' && Object.keys(album).length > 0;
+  const pictured = onlyPictures || (pictures ?? fresh);
+  const recent = fresh ? Object.fromEntries(latest.steps.filter((s) => s.image).map((s) => [s.target, s.image!])) : {};
   const tabs = narrow ? mobileTabs : desktopTabs;
   const failed = latest?.stage === 'failed' || latest?.stage === 'interrupted';
   const waiting = !project || busy;
   const emptyText = !project ? '正在打开项目…'
     : busy && latest?.stage === 'trial' ? '正在试运行'
     : busy && latest?.stage === 'repairing' ? '正在修复，稍后重新试运行'
+    : busy && latest?.kind === 'image' ? '正在画，画好会在这里打开'
     : busy && latest?.kind === 'build' ? '做好后会在这里打开'
     : busy ? '正在整理需求'
     : failed ? '这次没做完，可以在聊天里接着改'
     : '还没有小工具，说一句想做什么就开始。';
   const title = (project?.currentVersion ? project.title : latest?.plan?.title) ?? project?.title ?? '';
-  const lines = reply?.html ? reply.html.split('\n').length : 0;
 
   const featuresBefore = (run: RunView) =>
     project?.runs.find((r) => r.resultVersion === run.baseVersion && run.baseVersion > 0)?.plan?.features ?? null;
@@ -241,7 +280,7 @@ export function Workspace({ id }: { id: string }) {
   useEffect(() => {
     const el = chat.current;
     if (el && followChat.current) el.scrollTop = el.scrollHeight;
-  }, [latest?.id, latest?.stage, latest?.plan, reply?.note, chatOpen]);
+  }, [latest?.id, latest?.stage, latest?.plan, latest?.steps.length, reply?.note, chatOpen]);
 
   useEffect(() => {
     if (!receipt) return;
@@ -312,17 +351,20 @@ export function Workspace({ id }: { id: string }) {
   return (
     <div className="work" data-chat={chatOpen} data-expanded={expanded}>
       <header className="top">
-        <Logo />
-        <h1>{title}</h1>
+        <Link className="logo" href="/" aria-label="返回首页">
+          <svg width="9" height="16" viewBox="0 0 9 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M7.5 1.5 1.5 8l6 6.5" /></svg>
+          <Mark /><span>首页</span>
+        </Link>
+        <h1 title={title}>{title}</h1>
         {!!project?.currentVersion && <button type="button" className="version" title="查看版本历史"
           aria-label={'版本历史，当前版本 ' + project.currentVersion} onClick={() => setPanel('history')} disabled={busy}>版本 {project.currentVersion}</button>}
         <p className="keep-note">自动保存，{KEEP_DAYS} 天没打开的可能被清掉</p>
         {!!project?.currentVersion && <button type="button" className="quiet share-open" disabled={busy}
           onClick={() => setPanel('share')}>分享</button>}
-        <Link className="quiet new" href="/">新建</Link>
       </header>
 
       <section className="chat" id="chat" role={narrow ? "tabpanel" : undefined} aria-label="聊天" inert={narrow && !chatOpen}>
+        <p className="keep-phone">自动保存，{KEEP_DAYS} 天没打开的可能被清掉</p>
         <div className="runs" ref={chat} onScroll={(event) => {
           const el = event.currentTarget;
           followChat.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
@@ -333,12 +375,13 @@ export function Workspace({ id }: { id: string }) {
               run={run}
               latest={run === latest}
               live={run === latest && writing
-                ? { step: writing.step, startedAt: writing.startedAt, began: began.current, thinking: writing.thinking, note: reply?.note ?? '' } satisfies Live
+                ? { step: writing.step, startedAt: writing.startedAt, began: began.current, thinking: writing.thinking, note: '', lines: writingNow ? lines : 0 } satisfies Live
                 : null}
               previous={featuresBefore(run)}
               busy={busy}
               onRetry={() => execute({ runId: crypto.randomUUID(), retryOf: run.id, mode })}
               onPick={write}
+              imageUrl={imageUrl}
             />
           ))}
         </div>
@@ -350,6 +393,7 @@ export function Workspace({ id }: { id: string }) {
           onMode={setMode}
           onSubmit={submit}
           busy={waiting}
+          pending={busy}
           label="说一句"
           placeholder={project?.currentVersion ? '想改哪里？也可以直接问' : busy ? '可以先写下想改的地方' : '想做什么？也可以接着聊'}
           action="发送"
@@ -380,7 +424,10 @@ export function Workspace({ id }: { id: string }) {
               >{labels[key]}</button>
             ))}
           </div>
-          {tab === 'preview' && live && (
+          {tab === 'preview' && pictured && !onlyPictures && !busy && (
+            <div className="tools"><button type="button" className="quiet" onClick={() => showPictures(false)}>看网页</button></div>
+          )}
+          {tab === 'preview' && live && !pictured && (
             <div className="tools">
               <button type="button" className="quiet phone-toggle" aria-pressed={phone} onClick={() => setPhone(!phone)}>手机宽度</button>
               <button type="button" className="quiet" onClick={preview.reload} disabled={!!trial}>重新加载</button>
@@ -397,11 +444,11 @@ export function Workspace({ id }: { id: string }) {
           )}
           {tab === 'code' && busy && (
             <span className="stream-state">{latest?.stage === 'trial' ? '正在试运行' :
-              latest?.stage === 'repairing' ? '正在修复' : lines ? `已写 ${lines} 行` : '正在准备'}</span>
+              latest?.stage === 'repairing' ? '正在修复' : writingNow ? `已写 ${lines} 行` : '正在做'}</span>
           )}
           {tab === 'code' && code && !busy && (
             <div className="tools">
-              <button type="button" className="quiet edit-source" onClick={() => setPanel('editor')}>编辑代码</button>
+              {!onlyPictures && <button type="button" className="quiet edit-source" onClick={() => setPanel('editor')}>编辑代码</button>}
               <button type="button" className="quiet" onClick={copy} aria-live="polite">{copyLabel}</button>
             </div>
           )}
@@ -421,21 +468,35 @@ export function Workspace({ id }: { id: string }) {
               busy={waiting}
               emptyText={emptyText}
             />
+            {pictured && !(busy && latest?.kind === 'image') && (
+              <div className="album"><Pictures images={Object.keys(recent).length ? recent : album} shelf={shelf} /></div>
+            )}
           </div>
           {/* 切换时保留预览的运行状态和滚动位置。 */}
           <div id="code" role="tabpanel" aria-label="代码" className="pane over" hidden={tab !== 'code'}>
-            {tab === 'code' && <CodeView code={code} writing={running && (writing?.step === 'code' || writing?.step === 'repair')} />}
+            {tab === 'code' && (tree ? (
+              <div className="project">
+                <FileTree tree={tree} current={path} marks={marks} onOpen={setFile} imageUrl={imageUrl} />
+                <div className="source">
+                  <p className="path">{path}</p>
+                  {Object.hasOwn(tree.images, path)
+                    ? <Pictures images={{ [path]: tree.images[path] }} shelf={shelf} />
+                    : <CodeView code={code} path={path} writing={writingNow} />}
+                </div>
+              </div>
+            ) : <div className="empty"><p>{busy ? '代码马上出现在这里。' : '还没有代码。'}</p></div>)}
           </div>
         </div>
         {/* 只在手机上显示。 */}
-        {live && <button type="button" className="button revise-bar" onClick={() => write()}>接着改</button>}
+        {(live || onlyPictures) && <button type="button" className="button revise-bar" onClick={() => write()}>接着改</button>}
       </section>
       {receipt && <div className="receipt" role="status">{receipt}</div>}
-      {panel && project?.html && <VersionDialog panel={panel} url={api + '/versions'} base={project.currentVersion}
-        html={project.html} shelf={shelf} readData={preview.readData} test={test} settle={settleTrial} onClose={() => setPanel(null)}
-        onSaved={(number, html, title) => {
-          void shelf.fill(html).then(settleTrial);
-          setProject({ ...project, html, files: singlePage(html), title, currentVersion: number });
+      {panel && project?.files && <VersionDialog panel={panel} url={api + '/versions'} base={project.currentVersion}
+        html={project.html ?? ''} files={project.files} start={path} shelf={shelf} readData={preview.readData} test={test} settle={settleTrial} onClose={() => setPanel(null)}
+        onSaved={async (number) => {
+          const next = await get<ProjectView>(api);
+          settleTrial(next.html ? await shelf.fill(next.html) : null);
+          setProject(next);
           setPanel(null);
           setReceipt('已保存为版本 ' + number);
           open('preview');

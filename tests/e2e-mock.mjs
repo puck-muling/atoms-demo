@@ -94,7 +94,7 @@ await Promise.all([
     const cards = await page.$$('.example');
     assert.equal(cards.length, 3);
     await cards[1].click();
-    assert.match(await page.$eval('.composer textarea', (t) => t.value), /番茄钟/);
+    assert.match(await page.$eval('.composer textarea', (t) => t.value), /生成一张日出的照片/);
     assert.equal(await disabled(), false);
     await checkModes(page);
     await pickMode(page, '深度思考');
@@ -116,7 +116,7 @@ await Promise.all([
     await page.click('.plan summary');
     await see(page, '预览');
     assert.match(card, /多人同步/);
-    assert.match(card, /做好了一个计数器。[\s\S]*版本 1 · 用时 [\d.]+ 秒/);
+    assert.match(card, /\d+ 步，用时 [\d.]+ 秒，MiniMax M3[\s\S]*做好了一个计数器。[\s\S]*版本 1/);
     assert.equal((await text(page, 'button')).filter((t) => t === '下载').length, 1);
     await shot(page, '做好了');
     assert.equal(await page.$('.code'), null, '写完应自动切到预览');
@@ -390,6 +390,130 @@ await Promise.all([
     await alone.click('#add');
     assert.equal(await alone.$eval('#n', (e) => e.textContent), '1');
   }),
+  scene('制作过程：每一步都是真实动作，带文件名、增减行数和用时，刷新后一样', async (page) => {
+    await startFromHome(page, base, make('图文'));
+    await settle(page, 1);
+    await see(page, '聊天');
+    const rows = () => page.$$eval('.thread li', (els) => els.map((e) => e.innerText.replace(/\s+/g, ' ')));
+    const before = await rows();
+    const want = [/^想好要做什么 [\d.]+ 秒/, /^生成图片 assets\/sunrise\.jpg/, /^写了 index\.html ?\+11/, /^写了 styles\/main\.css ?\+3/, /^写了 scripts\/store\.js ?\+4/, /^写了 scripts\/app\.js ?\+4/, /^检查文件和语法，通过/, /^试运行，没有报错 3\.\d 秒/];
+    assert.equal(before.length, want.length, before.join('|'));
+    want.forEach((re, i) => assert.match(before[i], re));
+    assert.ok(await page.$eval('.process', (d) => d.open), '默认展开');
+    await page.waitForFunction(() => document.querySelector('.thread img')?.naturalWidth > 0);
+    await page.reload({ waitUntil: 'networkidle0' });
+    await page.waitForSelector('.thread li');
+    assert.deepEqual(await rows(), before);
+  }),
+  scene('代码文件夹：正在写哪个就跟到哪个；每个文件都能看、能改，改一个存成新版本', async (page) => {
+    await startFromHome(page, base, make('工具慢'));
+    await page.waitForSelector('.thread [data-kind=write]', { timeout: 15_000 });
+    await see(page, '代码');
+    await page.waitForFunction(() => document.querySelector('.tree .file[aria-current]')?.title === 'styles/main.css', { timeout: 20_000, polling: 50 });
+    await page.waitForFunction(() => document.querySelector('.tree .file[aria-current]')?.title === 'scripts/app.js', { timeout: 20_000, polling: 50 });
+    await settle(page, 1);
+    await see(page, '代码');
+    if (!PHONE) await page.click('.tab[aria-controls=code]');
+    const open = async (name, inside = '.source') => {
+      const box = inside === '.source' ? '.project' : '.draft-area';
+      if (PHONE) await page.click(`${box} .pick-file`);
+      await page.evaluate((b, n) => [...document.querySelectorAll(`${b} .tree .file`)].find((f) => f.title === n).click(), box, name);
+    };
+    assert.deepEqual(await page.$$eval('.tree .folder', (els) => els.map((e) => e.textContent)), ['styles', 'scripts']);
+    await open('styles/main.css');
+    assert.match((await text(page, '.code code'))[0] ?? await page.$eval('.code code', (c) => c.textContent), /^body \{ font-family/);
+    await shot(page, '代码文件夹');
+    await page.click('.edit-source');
+    await page.waitForSelector('.draft-area textarea');
+    assert.match(await page.$eval('.draft-area textarea', (t) => t.value), /^body/, '从正在看的文件开始改');
+    const write = (from, to) => page.$eval('.draft-area textarea', (el, a, b) => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value.replace(a, b));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, from, to);
+    await write('color: black', 'color: rgb(1, 2, 3)');
+    await open('scripts/app.js', '.draft-area');
+    await write('n++', 'n += 5');
+    await open('styles/main.css', '.draft-area');
+    assert.match(await page.$eval('.draft-area textarea', (t) => t.value), /rgb\(1, 2, 3\)/, '换文件不丢草稿');
+    await page.click('.try');
+    await page.waitForSelector('.draft-area .sample', { timeout: 12_000 });
+    await page.click('.commit');
+    await page.waitForFunction(() => document.querySelector('.version').textContent === '版本 2', { timeout: 8000 });
+    const frame = await liveFrame(page);
+    await frame.click('#add');
+    assert.deepEqual(await frame.evaluate(() => [document.querySelector('#n').textContent, getComputedStyle(document.querySelector('#add')).color]), ['5', 'rgb(1, 2, 3)']);
+    const id = new URL(page.url()).pathname.split('/').pop();
+    const files = await page.evaluate(async (p) => (await (await fetch(`/api/projects/${p}`)).json()).files.text, id);
+    assert.deepEqual(Object.keys(files), ['index.html', 'scripts/app.js', 'scripts/store.js', 'styles/main.css']);
+  }),
+  scene('只要图片：右边直接看图、能下载，刷新后还在；能分享，撤销后打不开', async (page) => {
+    await startFromHome(page, base, '生成一张日出的照片 场景:画图');
+    assert.match(await settle(page, 1), /画好了。海边日出/);
+    const see1 = async (p) => { await p.waitForFunction(() => document.querySelector('.pictures img')?.naturalWidth === 320, { timeout: 8000 }); };
+    await see(page, '预览');
+    await see1(page);
+    assert.match((await text(page, '.pictures figcaption'))[0], /sunrise\.jpg[\s\S]*320 × 181[\s\S]*下载图片/);
+    await shot(page, '看图');
+    await page.reload({ waitUntil: 'networkidle0' });
+    await see(page, '预览');
+    await see1(page);
+    const dir = mkdtempSync(join(process.env.PROFILE_ROOT || tmpdir(), 'shunshou-download-'));
+    const session = await page.createCDPSession();
+    await session.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir, browserContextId: page.browserContext().id });
+    await page.click('.pictures .button');
+    for (let i = 0; i < 50 && !readdirSync(dir).includes('sunrise.jpg'); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(readFileSync(join(dir, 'sunrise.jpg')).subarray(0, 3).toString('hex'), 'ffd8ff');
+    await page.click('.share-open');
+    await page.waitForSelector('.share-action');
+    await page.click('.share-action');
+    await page.waitForSelector('.link-box input');
+    const link = await page.$eval('.link-box input', (el) => el.value);
+    const guest = await (await browser.createBrowserContext()).newPage();
+    await guest.goto(link, { waitUntil: 'networkidle0' });
+    await see1(guest);
+    await page.click('.revoke');
+    await page.click('.share-action');
+    await page.waitForSelector('.link-box', { hidden: true });
+    await guest.reload({ waitUntil: 'networkidle0' });
+    assert.equal(await guest.$('.pictures'), null);
+    await page.click('.close-panel');
+    // 接着用它做网页，再把只有图片的版本恢复回来。
+    await edit(page, '用它做个网页 场景:图文');
+    await settle(page, 2);
+    await page.click('.version');
+    await page.waitForSelector('.past nav button:nth-child(2)');
+    await page.click('.past nav button:nth-child(2)');
+    await page.waitForSelector('.past .pictures img');
+    await page.click('.restore');
+    await page.waitForFunction(() => document.querySelector('.version').textContent === '版本 3', { timeout: 8000 });
+    await see(page, '预览');
+    await see1(page);
+  }),
+  scene('生图没成：说清原因，不自动重发，上一版还能用', async (page) => {
+    await startFromHome(page, base, make('正常'));
+    await settle(page, 1);
+    await edit(page, '画一张 场景:画不成');
+    assert.match(await settle(page, 2), /没画成 assets\/sunrise\.jpg[\s\S]*内容安全检查[\s\S]*右边还是版本 1/);
+    const frame = await liveFrame(page);
+    await frame.click('#add');
+    assert.equal(await frame.$eval('#n', (e) => e.textContent), '1');
+  }),
+  scene('联网：先搜再答，列出来源和查询日期', async (page) => {
+    await startFromHome(page, base, '今天青岛几点日出 场景:查一下');
+    const card = await settle(page, 1);
+    assert.match(card, /搜了“青岛 日出时间”[\s\S]*07:08 日出[\s\S]*来源（\d+年\d+月\d+日查）/);
+    assert.deepEqual(await page.$$eval('.sources a', (els) => els.map((a) => [a.href, a.rel])), [['https://example.com/qingdao', 'noopener noreferrer nofollow']]);
+    assert.equal(calls.filter((c) => c.url === '/v1/tools/search').every((c) => c.user === '青岛 日出时间'), true);
+  }),
+  scene('输入框：快到上限时说还能写几个字；做的时候说明模式从下一句开始', async (page) => {
+    await startFromHome(page, base, make('慢'));
+    await page.waitForFunction(() => /模式从下一句开始用/.test(document.querySelector('.composer-note').innerText));
+    await page.$eval('.composer textarea', (el) => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '字'.repeat(480));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.waitForFunction(() => /还能写 20 个字/.test(document.querySelector('.composer-note').innerText));
+  }),
   scene('工具循环：检查没过会自己改好；试运行报错只改坏的那个文件', async (page) => {
     await startFromHome(page, base, make('先错后对'));
     assert.match(await settle(page, 1), /做好了一个计数器。/);
@@ -450,22 +574,27 @@ await Promise.all([
     assert.doesNotMatch(card, /重试/);
     assert.deepEqual(await text(page, '.version'), ['版本 1']);
   }),
-  scene('首页：用这个做一点就开始，做过的项目能打开、能删，顶部能新建', async (page) => {
+  scene('首页：用这个做一点就开始，左上角回首页，最近的项目能打开、能删', async (page) => {
     await page.goto(base, { waitUntil: 'networkidle0' });
     await page.click('.use');
     await page.waitForFunction(() => location.pathname.startsWith('/p/'), { timeout: 15_000 });
     await settle(page, 1);
-    await page.click('.new');
-    await page.waitForSelector('.mine li');
-    assert.match((await text(page, '.mine li'))[0], /计数器[\s\S]*版本 1/);
+    await page.click('.logo');
+    await page.waitForSelector('.projects li');
+    assert.match((await text(page, '.projects li'))[0], /计数器[\s\S]*版本 1，今天/);
     await shot(page, '首页有项目');
-    await page.click('.mine a');
+    const drawn = await (await browser.createBrowserContext()).newPage();
+    await drawn.goto(base, { waitUntil: 'networkidle0' });
+    assert.equal(await drawn.$('.projects'), null, '第一次来的人看不到项目栏');
+    await drawn.close();
+    await page.click('.projects a');
     await page.waitForFunction(() => location.pathname.startsWith('/p/'));
     assert.equal(await (await liveFrame(page)).$eval('h1', (e) => e.textContent), '计数器');
     await page.goto(base, { waitUntil: 'networkidle0' });
     page.on('dialog', (d) => d.accept());
-    await page.click('.mine button');
-    await page.waitForFunction(() => !document.querySelector('.mine li'));
+    await page.hover('.projects li');
+    await page.click('.projects .drop');
+    await page.waitForFunction(() => !document.querySelector('.projects'));
   }),
   scene('版面：不横向溢出；手机上预览下面有“接着改”', async (page) => {
     const wide = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);

@@ -340,6 +340,7 @@ float core=exp(-dot(p,p)*60.);vC=mix(vec3(1.,.76,.39),vec3(1.,.95,.86),uFlat)*mi
     } if (name === shape && !data) return; for (let i = 0; i < M; i++) { const q = clamp(k * 1.7 - AR[i * 4] * .7), e = q * q * (3 - 2 * q); for (let z = 0; z < 3; z++) A0[i * 3 + z] = lerp(A0[i * 3 + z], A1[i * 3 + z], e); } A1.set(shapes[name]); go.attributes.position.needsUpdate = go.attributes.aTo.needsUpdate = true; k = still || calm ? 1 : 0; shape = name; }
 
   const mouse = new Vector2(0, 0), soft = new Vector2(0, 0), ray = new Raycaster(), pl = new Plane(), hit = new Vector3(); let ptr = false;
+  let dock = 0;
   function size() { const w = innerWidth, h = innerHeight; R.setSize(w, h, false); cam.aspect = w / h; U.uPx.value = h * dpr / (2 * Math.tan(cam.fov * Math.PI / 360)); }
   const screenOf = (p) => { const v = p.clone().project(cam); return [(v.x * .5 + .5) * innerWidth, (-v.y * .5 + .5) * innerHeight]; };
   const worldAt = (x, y, z = 0) => { ray.setFromCamera(new Vector2(x / innerWidth * 2 - 1, 1 - y / innerHeight * 2), cam); pl.setFromNormalAndCoplanarPoint(cam.getWorldDirection(new Vector3()).negate(), new Vector3(0, 0, z)); return ray.ray.intersectPlane(pl, new Vector3()) || new Vector3(); };
@@ -378,7 +379,7 @@ float core=exp(-dot(p,p)*60.);vC=mix(vec3(1.,.76,.39),vec3(1.,.95,.86),uFlat)*mi
     const G = U.uGlow.value = lit * cur.glow * (1 + pulse + kick * .42); U.uT.value = t; U.uForm.value = form; U.uFade.value = cur.fade;
     cam.position.copy(cur.cam); cam.position.x += soft.x * .42; cam.position.y += soft.y * .26; if (phone) cam.position.sub(cur.at).multiplyScalar(cur.shift > .5 ? 1.62 : 1.5).add(cur.at);
     else if(innerWidth/innerHeight < 1.42) cam.position.sub(cur.at).multiplyScalar(lerp(1,1.42*innerHeight/innerWidth,cur.shift)).add(cur.at); cam.lookAt(cur.at); U.uFocus.value = cam.position.distanceTo(both.position) - .3;
-    const W0 = innerWidth, H0 = innerHeight; if (phone) cam.setViewOffset(W0, H0, 0, H0 * .245 * cur.shift, W0, H0); else cam.setViewOffset(W0, H0, -W0 * .225 * cur.shift, 0, W0, H0); cam.updateMatrixWorld(true);
+    const W0 = innerWidth, H0 = innerHeight; if (phone) cam.setViewOffset(W0, H0, 0, H0 * .245 * cur.shift, W0, H0); else cam.setViewOffset(W0, H0, -W0 * .225 * cur.shift - dock * (.5 - .225 * cur.shift), 0, W0, H0); cam.updateMatrixWorld(true);
     orb.position.copy(L); halo.position.copy(L); const Lt = L.clone(); L.lerp(palmL, .62); halo.material.uniforms.uS.value = .9 + kick * .7; orb.quaternion.copy(cam.quaternion); if (flat < .5) orb.quaternion.identity(); OU.uK.value = k; OU.uFlat.value = flat;
     if (ptr) { hit.copy(worldAt((mouse.x + 1) / 2 * W0, (1 - mouse.y) / 2 * H0, .1)); U.uPtr.value.lerp(hit, e(14)); } U.uPush.value += ((ptr && !calm ? 1 : 0) - U.uPush.value) * e(5);
     let on = false; sk.forEach((s, q) => { if (s.t >= 1) { if (sa[q]) { sa[q] = 0; on = true; } return; } on = true; s.t = Math.min(1, s.t + dt / s.d); const z = s.t * s.t * (3 - 2 * s.t), y = 1 - z; sp[q * 3] = y * y * s.a.x + 2 * y * z * s.b.x + z * z * L.x; sp[q * 3 + 1] = y * y * s.a.y + 2 * y * z * s.b.y + z * z * L.y; sp[q * 3 + 2] = y * y * s.a.z + 2 * y * z * s.b.z + z * z * L.z; sa[q] = Math.min(1, s.t * 6) * (1 - s.t * .3) * s.w; if (s.t >= 1) kick = Math.min(.7, kick + .006); }); if (on) gs.attributes.position.needsUpdate = gs.attributes.aA.needsUpdate = true;
@@ -392,6 +393,8 @@ float core=exp(-dot(p,p)*60.);vC=mix(vec3(1.,.76,.39),vec3(1.,.95,.86),uFlat)*mi
   return {
     to(x) { target = clamp(x, 0, KEY.length - 1); if (calm || still) { prog = target; if (still) vis(); } },
     tempo(x) { tempo = x; }, tune(i, o, fan) { const k = KEY[i]; Object.assign(k, o); k.q = face(k.f, k.n); for (const z of ['hp', 'cam', 'at']) if (Array.isArray(k[z])) k[z] = V(k[z]); if (fan) st.fan = fan; }, light(f) { onlight.push(f); }, stats: () => ({ dpr, slow }),
+    /** 左边被侧栏占掉多宽，手要跟着往右让。 */
+    dock(width) { dock = width; },
     spark(x, y, n = 6, wide = 10) { if (calm) return; for (let i = 0; i < n; i++) { const s = sk[next]; next = (next + 1) % K; s.a = worldAt(x + (Math.random() - .5) * wide, y + (Math.random() - .5) * 14, .6); s.b = s.a.clone().lerp(U.uL.value, .45).add(new Vector3((Math.random() - .5) * .9, .5 + Math.random() * 1.2, .5 + Math.random() * 1.1)); s.t = 0; s.d = .75 + Math.random() * .6; s.w = .25 + Math.pow(Math.random(), 3) * 1.1; } },
     // 接住一句话：先聚成那句话，手指合拢，再化成光
     receive(text, caret) {

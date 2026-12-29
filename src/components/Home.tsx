@@ -11,6 +11,7 @@ import { Logo } from './Logo';
 import { useAllowance } from './useAllowance';
 
 const REPO = 'https://github.com/puck-muling/atoms-demo';
+const QUICK = ['做个记账小工具', '生成一张日出的照片', '做个倒数日'];
 const EXAMPLES = [
   { name: '记账小工具', said: '做个记账小工具', took: '标准模式，用时 38 秒' },
   { name: '番茄钟', said: '你给我做一个番茄钟出来，我看一下。', took: '标准模式，用时 27 秒' },
@@ -41,7 +42,16 @@ function Demo({ name, html }: { name: string; html: string }) {
   return <div className="demo-slot" ref={host} />;
 }
 
-const day = (at: number) => new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' });
+/** 今天、昨天直接说，再早的写日期。 */
+function day(at: number): string {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  if (at >= start.getTime()) return '今天';
+  if (at >= start.getTime() - 86_400_000) return '昨天';
+  return new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' });
+}
+/** 手机上先露出几个，其余点开再看。 */
+const FIRST = 3;
 
 export function Home({ demos }: { demos: string[] }) {
   const root = useRef<HTMLDivElement>(null);
@@ -54,6 +64,7 @@ export function Home({ demos }: { demos: string[] }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [all, showAll] = useState(false);
   const { allowance, refresh } = useAllowance(mode, setMode);
 
   useEffect(() => {
@@ -79,6 +90,7 @@ export function Home({ demos }: { demos: string[] }) {
         light.current = mountLight(root.current, input.current);
         root.current.classList.toggle('static-sky', !light.current);
         light.current?.tempo(currentMode.current);
+        light.current?.side();
       }
     }).catch(() => { if (active) root.current?.classList.add('static-sky'); });
     return () => {
@@ -93,6 +105,9 @@ export function Home({ demos }: { demos: string[] }) {
     currentMode.current = mode;
     light.current?.tempo(mode);
   }, [mode]);
+
+  const some = projects.length > 0;
+  useEffect(() => { light.current?.side(); }, [some]);
 
   function fill(text: string) {
     setDraft(text);
@@ -138,14 +153,34 @@ export function Home({ demos }: { demos: string[] }) {
     }
   }
 
+  const list = some && (
+    <aside className="projects" aria-label="我的项目">
+      <button type="button" className="make" onClick={() => {
+        fill('');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }}>新建</button>
+      <h2>最近的项目{projects.length > FIRST && (
+        <button type="button" className="more" aria-expanded={all} onClick={() => showAll(!all)}>{all ? '收起' : `全部 ${projects.length} 个`}</button>
+      )}</h2>
+      <ul data-all={all}>
+        {projects.map((p) => (
+          <li key={p.id}>
+            <a href={`/p/${p.id}`}><b>{p.title}</b><span>{p.currentVersion ? `版本 ${p.currentVersion}` : '只聊过天'}，{day(p.openedAt)}</span></a>
+            <button type="button" className="drop" aria-label={`删除“${p.title}”`} title="删除" onClick={() => drop(p)}>×</button>
+          </li>
+        ))}
+      </ul>
+      <p>自动保存在这个浏览器名下。{KEEP_DAYS} 天没打开的可能被清掉。</p>
+    </aside>
+  );
+
   return (
-    <div ref={root} className="landing" id="top">
+    <div ref={root} className="landing" id="top" data-side={some}>
       <canvas id="sky" aria-hidden="true" />
       <header>
         <div className="wrap">
           <Logo home />
           <nav aria-label="主导航">
-            {projects.length > 0 && <a className="keep" href="#mine">做过的项目</a>}
             <a href="#how">怎么做的</a>
             <a href="#real">做出来的东西</a>
             <a className="keep" href={REPO}>GitHub</a>
@@ -157,7 +192,7 @@ export function Home({ demos }: { demos: string[] }) {
           <div className="wrap">
             <div className="pitch">
               <h1><span>说句话，</span><span>小工具就到手。</span></h1>
-              <p className="lead">想要什么，直接说。<span>做好了马上能用，不用注册。</span></p>
+              <p className="lead">想要什么，直接说。<span>做好了马上能用{some ? '。' : '，不用注册。'}</span></p>
               <Composer
                 home
                 inputRef={input}
@@ -177,12 +212,11 @@ export function Home({ demos }: { demos: string[] }) {
               />
               <div className="quick">
                 <span>没想好？试试</span>
-                {EXAMPLES.map(x => (
-                  <button key={x.name} type="button" className="example" disabled={busy} onClick={() => fill('做个' + x.name)}>
-                    做个{x.name}
-                  </button>
+                {QUICK.map((said) => (
+                  <button key={said} type="button" className="example" disabled={busy} onClick={() => fill(said)}>{said}</button>
                 ))}
               </div>
+              {list}
             </div>
           </div>
         </section>
@@ -190,7 +224,7 @@ export function Home({ demos }: { demos: string[] }) {
           <div className="wrap"><div><h2>你说句话</h2><p>不用想得很周全。哪里没说明白，它会先问你一句，再动手。</p></div></div>
         </section>
         <section className="act" data-k="2">
-          <div className="wrap"><div><h2>它替你做</h2><p>列清单，写代码，检查，试运行。走到哪一步，你都看得见。</p></div></div>
+          <div className="wrap"><div><h2>它替你做</h2><p>写代码、画图、上网查、检查、试运行。每做一步，你都看得见。</p></div></div>
         </section>
         <section className="act" data-k="3">
           <div className="wrap"><div><h2>交到你手上</h2><p>马上能用。哪里不合心意，接着说一句就改。想带走，下载成一个文件，断网也能打开。</p></div></div>
@@ -214,27 +248,11 @@ export function Home({ demos }: { demos: string[] }) {
             </div>
           </div>
         </section>
-        {projects.length > 0 && (
-          <section className="mine wrap slab" id="mine" data-k="4" aria-labelledby="mine-title">
-            <h2 id="mine-title">做过的项目</h2>
-            <ul>
-              {projects.map((p) => (
-                <li key={p.id}>
-                  <a href={`/p/${p.id}`}>
-                    <b>{p.title}</b>
-                    <span>{p.currentVersion ? `版本 ${p.currentVersion}` : '还没有小工具'}，{day(p.openedAt)}打开过</span>
-                  </a>
-                  <button type="button" aria-label={`删除“${p.title}”`} onClick={() => drop(p)}>删除</button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
         <section data-k="4">
           <div className="wrap honest">
             <h2>有些事，它现在还做不了</h2>
             <ul>
-              <li>不能联网查天气、新闻，也不能多人同步</li>
+              <li>它自己能联网查资料，做出来的小工具不能联网，也不能多人同步</li>
               <li>没有登录和支付，不能上架应用商店</li>
               <li>项目和数据自动保存。换个浏览器就看不到了，想长期留着可以下载一份。</li>
               <li>{KEEP_DAYS} 天没打开的项目可能被清掉。每人最多存 {MAX_PROJECTS} 个，存满时先清只聊过天的。</li>

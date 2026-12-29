@@ -815,36 +815,38 @@ test('静态约束守卫：当前仓库通过，新增 any、裸 JSON.parse 断�
 
 test('工作台：新代码到达前保留预览，不能把旧版当成正在写的代码', () => {
   for (const stage of ['planned', 'coding', 'repairing'] as const) {
-    assert.deepEqual(workspaceView(stage, '', '旧版', null, false), { tab: 'preview', selected: 'preview', code: '' });
-    assert.equal(workspaceView(stage, '新版', '旧版', null, false).selected, 'code');
-    assert.equal(workspaceView(stage, '新版', '旧版', 'preview', false).selected, 'preview');
+    assert.deepEqual(workspaceView(stage, false, null, false), { tab: 'preview', selected: 'preview' });
+    assert.equal(workspaceView(stage, true, null, false).selected, 'code');
+    assert.equal(workspaceView(stage, true, 'preview', false).selected, 'preview');
   }
   for (const stage of ['failed', 'interrupted', 'replied'] as const) {
-    assert.equal(workspaceView(stage, '未通过', '旧版', 'code', false).code, '旧版');
-    assert.equal(workspaceView(stage, '', '旧版', 'code', false).selected, 'code');
+    assert.equal(workspaceView(stage, true, null, false).selected, 'preview');
+    assert.equal(workspaceView(stage, false, 'code', false).selected, 'code');
   }
-  assert.equal(workspaceView('done', '', '新版', null, false).selected, 'preview');
+  assert.equal(workspaceView('done', false, null, false).selected, 'preview');
 });
 
 test('工作台：手机当前选项只跟随可见面板', () => {
-  assert.equal(workspaceView('coding', '新代码', null, null, true).selected, 'chat');
-  assert.equal(workspaceView('trial', '新代码', null, 'preview', true).selected, 'chat');
-  assert.equal(workspaceView('trial', '新代码', null, 'code', false).selected, 'code');
+  assert.equal(workspaceView('coding', true, null, true).selected, 'chat');
+  assert.equal(workspaceView('trial', true, 'preview', true).selected, 'chat');
+  assert.equal(workspaceView('trial', true, 'code', false).selected, 'code');
 });
 
 test('第三版：版本指令、公开快照和目录只接收完整且合法的字段', () => {
   const token = crypto.randomUUID();
   assert.ok(parseCommand({ action: 'prepare', base: 2, change: { restore: 1 } }));
-  assert.ok(parseCommand({ action: 'save', base: 1, change: { html: HTML }, ticket: token, ok: true }));
+  assert.ok(parseCommand({ action: 'save', base: 1, change: { files: { 'index.html': HTML } }, ticket: token, ok: true }));
   assert.ok(parseCommand({ action: 'revoke', token }));
   assert.ok(isCatalog({ share: { number: 1, token }, versions: [{ number: 1, at: Date.now(), source: 'manual' }] }));
   assert.ok(!isCatalog({ share: null, versions: [{ number: 1, at: 1, source: '__proto__' }] }));
   assert.ok(!isSnapshot({ number: 1, html: {} }));
   for (const value of [null, [], {}, { action: 'share', base: 1.1 }, { action: 'share', base: '2' },
     { action: 'revoke', token: 'x' }, { action: 'prepare', base: 1, change: { restore: 1 } },
-    { action: 'prepare', base: 2, change: { html: HTML, restore: 1 } },
-    { action: 'prepare', base: 2, change: { html: 'x'.repeat(120001) } },
-    { action: 'save', base: 1, change: { html: HTML }, ticket: token, ok: false }]) {
+    { action: 'prepare', base: 2, change: { files: { 'index.html': HTML }, restore: 1 } },
+    { action: 'prepare', base: 2, change: { html: HTML } }, { action: 'prepare', base: 2, change: { files: {} } },
+    { action: 'prepare', base: 2, change: { files: { 'index.html': 'x'.repeat(120001) } } }, { action: 'prepare', base: 2, change: { files: { '../x.js': 'a' } } },
+    { action: 'prepare', base: 2, change: { files: { 'a.js': ' ' } } },
+    { action: 'save', base: 1, change: { files: { 'index.html': HTML } }, ticket: token, ok: false }]) {
     assert.equal(parseCommand(value), null);
   }
 });
@@ -866,15 +868,15 @@ test('第三版：版本冲突、试运行凭证绑定、历史数据保留、�
     assert.throws(() => changeVersion(id, other, { action: 'share', base: 1 }), /找不到/);
     const share = changeVersion(id, who, { action: 'share', base: 1 });
     assert.ok(isShare(share));
-    const change = { html: HTML.replace('好', '更新') };
+    const change = { files: { 'index.html': HTML.replace('好', '更新') } };
     const input = { action: 'prepare', base: 1, change } as const;
-    assert.throws(() => changeVersion(id, who, { ...input, change: { html: '<body>' } }), /没.*写完/);
+    assert.throws(() => changeVersion(id, who, { ...input, change: { files: { 'index.html': '<body>' } } }), /没.*写完/);
     const ready = changeVersion(id, who, input);
     assert.ok(isTicket(ready));
     const save = { ...input, action: 'save', ok: true, ticket: ready.ticket } as const;
     assert.throws(() => changeVersion(id, who, save), /失效/);
     t.mock.timers.tick(4000);
-    assert.throws(() => changeVersion(id, who, { ...save, change: { html: HTML + ' ' } }), /失效/);
+    assert.throws(() => changeVersion(id, who, { ...save, change: { files: { 'index.html': HTML + ' ' } } }), /失效/);
     assert.deepEqual(changeVersion(id, who, save), { number: 2, title: '工具' });
     assert.throws(() => changeVersion(id, who, save), /版本已变化/);
     assert.deepEqual(db.sharedVersion(share.token), { number: 1, html: HTML, files: singlePage(HTML) });

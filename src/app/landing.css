@@ -183,12 +183,6 @@
 @media(min-width:360px) and (max-width:374px) {
   .landing .hero-form textarea::placeholder { letter-spacing:-.02em; }
 }
-.landing .mine ul { margin-top: 8px; }
-.landing .mine li { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--edge); }
-.landing .mine a { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; padding: 11px 0; text-decoration: none; }
-.landing .mine a:hover b { text-decoration: underline; }
-.landing .mine b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.landing .mine span { font-size: var(--size-3); color: var(--dim); }
 .composer .modes label { display:flex; flex-direction:column; }
 .composer .modes label::before { content:attr(data-time); order:2; }
 .composer .modes input { width:100%; height:100%; }
@@ -202,12 +196,9 @@
 .composer .composer-note .left { display:inline-block; margin-left:12px; }
 .composer .composer-note .closed { display:block; }
 .composer .composer-note em { font-style:normal; }
-.composer .composer-note strong, .landing .mine button { color:var(--candle); }
+.composer .composer-note strong { color:var(--candle); }
 .landing .quick { align-items:baseline; }
 .landing button:disabled { cursor:not-allowed; }
-.landing .mine { padding:clamp(20px,4vw,46px); scroll-margin-top:40px; }
-.landing .mine h2 { font-size:clamp(26px,3vw,40px); }
-.landing .mine button { min-height:44px; min-width:48px; color:#ffd5c7; padding:8px 0 8px 12px; }
 .landing .tool button:disabled { opacity:.65; }
 @media(min-width:981px) and (max-width:1100px) {
   .landing .hero-form .go { padding-inline:14px; }
@@ -216,7 +207,6 @@
 @media(max-width:980px) {
   .landing .composer-note { font-size:13px; margin-top:10px; }
   .landing .composer-note .left { margin-left:6px; }
-  .landing .mine span { width:100%; }
 }
 @media(max-width:359px) {
   .landing nav { gap:10px; font-size:14px; }
@@ -245,4 +235,50 @@
 }
 @media (min-width: 481px) and (max-width: 980px) {
   .landing.static-sky .hero { background-size: auto 100svh; }
+}
+
+/* 做过的项目：宽屏在左侧，窄屏排在输入框下面。没有项目时不出现，首页和原来一样。 */
+.projects ul { list-style:none; padding:0; }
+.projects li { position:relative; display:flex; align-items:center; border-radius:10px; }
+.projects li:hover, .projects li:focus-within { background:#ffffff12; }
+.projects a { flex:1; min-width:0; text-decoration:none; }
+.projects b { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.projects span, .projects p { font-size:13px; color:#cdd7ef; }
+.landing .projects h2 { display:flex; align-items:center; font-size:14px; font-weight:500; line-height:1.6; letter-spacing:0; }
+.projects .drop { flex:none; width:36px; height:36px; border-radius:8px; font-size:18px; color:#dbe3f6; }
+.projects .drop:hover { background:#ffffff1f; }
+@media (min-width:1100px) {
+  .projects { position:fixed; inset:0 auto 0 0; z-index:2; width:264px; display:flex; flex-direction:column; padding:86px 14px 18px; background:#1c2846e0; }
+  .projects .make { flex:none; margin-bottom:22px; padding:10px 14px; border-radius:12px; background:#ffffff14; border:1px solid #dfe7ff3d; text-align:left; font-weight:500; }
+  .projects .make::before { content:"＋"; margin-right:12px; }
+  .projects .make:hover { background:#ffffff24; }
+  .landing .projects h2 { padding:0 10px 6px; color:#cdd7ef; }
+  .projects .more { display:none; }
+  .projects ul { flex:1; min-height:0; overflow:auto; scrollbar-width:thin; }
+  .projects a { padding:9px 10px; }
+  .projects b { display:block; }
+  .projects .drop { opacity:0; margin-right:4px; }
+  .projects li:is(:hover,:focus-within) .drop { opacity:1; }
+  .projects p { flex:none; padding:14px 10px 0; }
+  .landing[data-side=true] header { z-index:3; }
+  .landing[data-side=true] header .wrap { width:auto; margin:0; padding:26px 40px 26px 24px; }
+  .landing[data-side=true] main > section > .wrap { width:min(1160px,100% - 72px - 264px); margin-left:max(312px,264px + (100% - 264px - 1160px) / 2); margin-right:0; }
+  .landing[data-side=true] .end { padding-left:264px; }
+  .landing[data-side=true] .pitch { width:min(540px,100%); }
+  .landing[data-side=true] h1 { font-size:clamp(40px,4.2vw,62px); }
+}
+@media (hover:none) { .projects .drop { opacity:1 !important; } }
+@media (max-width:1099px) {
+  .projects { margin-top:20px; }
+  .projects :is(.make,p) { display:none; }
+  .landing .projects h2 { font-size:15px; font-weight:600; }
+  .projects .more { margin-left:auto; font-size:14px; min-height:36px; }
+  .projects ul:not([data-all=true]) li:nth-child(n+4) { display:none; }
+  .projects li { border-bottom:1px solid #ffffff2e; border-radius:0; }
+  .projects a { display:flex; align-items:baseline; gap:12px; padding:11px 0; }
+  .projects span { margin-left:auto; white-space:nowrap; }
+}
+@media (max-width:980px) {
+  .landing[data-side=true] .hero { padding-top:calc(37svh - 22px); }
+  .landing[data-side=true] .quick { display:none; }
 }

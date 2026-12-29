@@ -94,8 +94,15 @@ export function mountLight(root: HTMLElement, input: HTMLTextAreaElement) {
     scene!.receive(text, caret);
     return 2650;
   }
+  // 侧栏出现、收起或窗口变宽窄时，重新量一次。
+  const side = () => {
+    const bar = root.querySelector<HTMLElement>('.projects');
+    scene.dock(bar && getComputedStyle(bar).position === 'fixed' ? bar.offsetWidth : 0);
+  };
+  window.addEventListener('resize', side, options);
+  side();
   return {
-    receive, clear,
+    receive, clear, side,
     tempo(mode: ModeId) { scene.tempo({ fast: 1.35, standard: 1, deep: .62 }[mode]); },
     destroy() { clear(); listeners.abort(); scene.destroy(); },
   };

@@ -1,12 +1,17 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { get, post } from '@/lib/client';
-import { MAX_HTML } from '@/lib/limits';
+import { compose } from '@/lib/compose';
+import { copyTree, isImagePath, sourceSize, type Tree } from '@/lib/files';
+import { MAX_SOURCE } from '@/lib/limits';
 import type { AppData, TrialResult } from '@/lib/types';
 import { isCatalog, isShare, isSnapshot, isTicket, sources, type Catalog, type Change, type Snapshot } from '@/lib/versions';
 import type { Shelf } from '@/lib/pictures';
+import { FileTree } from './FileTree';
+import { Pictures } from './Pictures';
 import { Sample } from './Sample';
+import type { Mark } from './work-files';
 
 const headings = { history: '版本历史', editor: '编辑代码', share: '只读分享' };
 export type Panel = keyof typeof headings;
@@ -15,11 +20,14 @@ type Props = {
   url: string;
   base: number;
   html: string;
+  files: Tree;
+  /** 打开编辑时先看哪个文件。 */
+  start: string;
   shelf: Shelf;
   readData: () => AppData;
   test: (html: string) => Promise<TrialResult>;
   settle: (html: string | null) => void;
-  onSaved: (number: number, html: string, title: string) => void;
+  onSaved: (number: number) => Promise<void>;
   onClose: () => void;
 };
 
@@ -29,26 +37,39 @@ function invalid(): never {
 const reason = (e: unknown) => e instanceof Error ? e.message : '操作未完成。';
 const date = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-export function VersionDialog({ panel, url, base, html, shelf, readData, test, settle, onSaved, onClose }: Props) {
+/** 一个版本的样子：有网页就试用，只有图片就看图。 */
+function Shown({ html, files, data, title, shelf }: { html: string; files: Tree; data: AppData; title: string; shelf: Shelf }) {
+  return html ? <Sample html={html} data={data} title={title} shelf={shelf} /> : <Pictures images={files.images} shelf={shelf} />;
+}
+
+export function VersionDialog({ panel, url, base, html, files, start, shelf, readData, test, settle, onSaved, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [selected, select] = useState<Omit<Snapshot, 'files'>>({ number: base, html });
+  const [selected, select] = useState<Snapshot>({ number: base, html, files });
   const [data] = useState(readData);
   const [compare, setCompare] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const finder = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [missed, setMissed] = useState(false);
-  const [draft, setDraft] = useState(html);
+  const [edited, setEdited] = useState(files.text);
+  const [path, setPath] = useState(() => (Object.hasOwn(files.text, start) ? start : Object.keys(files.text)[0] ?? ''));
+  const draft = edited[path] ?? '';
+  const setDraft = (text: string) => setEdited((all) => ({ ...all, [path]: text }));
+  const changed = Object.fromEntries(Object.entries(edited).filter(([name, text]) => text !== files.text[name]));
+  const marks = Object.fromEntries(Object.keys(changed).map((name): [string, Mark] => [name, '改过']));
+  const drafted = useMemo(() => ({ ...copyTree(files), text: edited }), [files, edited]);
+  const size = sourceSize(drafted);
   const [passed, setPassed] = useState('');
   const [viewing, setViewing] = useState(false);
+  const [tried, setTried] = useState('');
   const [progress, setProgress] = useState('');
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const busy = !!progress;
-  const dirty = draft !== html;
+  const dirty = Object.keys(changed).length > 0;
   const share = catalog?.share;
   const link = share ? location.origin + '/share#' + share.token : '';
   const chosen = selected.number;
@@ -121,31 +142,35 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
   });
 
   const run = async (change: Change, code: string) => {
+    // 只有图片的版本不用试运行。
+
     const ready = await post<unknown>(url, { action: 'prepare', base, change });
     if (!isTicket(ready)) invalid();
+    if (!code) return ready.ticket;
     const result = await test(await shelf.fill(code));
     settle(null);
     if (!result.ok) throw new Error(result.error);
     return ready.ticket;
   };
 
-  const save = async (change: Change, code: string, ticket: string) => {
+  const save = async (change: Change, ticket: string) => {
     setProgress('正在保存…');
     const next = await post<unknown>(url, { action: 'save', base, change, ticket, ok: true });
-    if (!next || typeof next !== 'object' || !('number' in next) || next.number !== base + 1 ||
-        !('title' in next) || typeof next.title !== 'string') invalid();
-    onSaved(next.number, code, next.title);
+    if (!next || typeof next !== 'object' || !('number' in next) || next.number !== base + 1) invalid();
+    await onSaved(next.number);
   };
 
   const restore = () => perform('正在用当前数据试运行…', async () => {
     const change = { restore: chosen };
     const ticket = await run(change, selected.html);
-    await save(change, selected.html, ticket);
+    await save(change, ticket);
   });
 
   const preview = () => perform('正在检查并试运行…', async () => {
     setPassed('');
-    setPassed(await run({ html: draft }, draft));
+    const page = compose(drafted);
+    setPassed(await run({ files: changed }, page.html));
+    setTried(page.html);
     setViewing(true);
   });
 
@@ -187,11 +212,11 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
           <div className="snapshots" data-split={compare}>
             <section>
               {compare && <b>版本 {chosen}</b>}
-              <Sample shelf={shelf} key={chosen} html={selected.html} data={data} title={'预览版本 ' + chosen} />
+              <Shown shelf={shelf} key={chosen} html={selected.html} files={selected.files} data={data} title={'预览版本 ' + chosen} />
             </section>
             {compare && <section>
               <b>当前版本 {base}</b>
-              <Sample shelf={shelf} html={html} data={data} title="当前版本对照" />
+              <Shown shelf={shelf} html={html} files={files} data={data} title="当前版本对照" />
             </section>}
           </div>
         </div>
@@ -212,8 +237,10 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
           <button type="button" disabled={!query} onClick={find}>下一处</button>
           {missed && <span role="status">未找到</span>}
         </div>}
-        <div className="draft-area">
-          <textarea ref={editor} aria-label="编辑网页代码"
+        <div className="draft-area" data-viewing={viewing}>
+          {!viewing && <FileTree tree={{ text: edited, images: {} }} current={path} marks={marks} imageUrl={() => ''}
+            onOpen={(next) => { if (!isImagePath(next)) { setPath(next); setMissed(false); } }} />}
+          <textarea ref={editor} key={path} aria-label={'编辑 ' + path}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
                 e.preventDefault();
@@ -224,19 +251,19 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
             readOnly={busy} value={draft} hidden={viewing} onChange={(e) => {
               setDraft(e.target.value); setMissed(false); setPassed(''); setError(''); setConfirmClose(false);
             }} />
-          {viewing && <Sample shelf={shelf} html={draft} title="草稿预览" data={data} />}
+          {viewing && <Sample shelf={shelf} html={tried} title="草稿预览" data={data} />}
         </div>
         <footer>
           <p>{viewing ? '试运行通过。这里的操作不会保存。' : '改完先试运行，通过后可保存新版本。'}
-            {!viewing && <small> {draft.length.toLocaleString()} / {MAX_HTML.toLocaleString()}</small>}</p>
+            {!viewing && <small> 共 {size.toLocaleString()} / {MAX_SOURCE.toLocaleString()} 字</small>}</p>
           {viewing
             ? <button type="button" className="quiet" disabled={busy} onClick={() => setViewing(false)}>继续编辑</button>
-            : <button type="button" className="quiet try" disabled={busy || !dirty || !draft.trim() || draft.length > MAX_HTML} onClick={preview}>试运行</button>}
+            : <button type="button" className="quiet try" disabled={busy || !dirty || Object.values(changed).some((c) => !c.trim()) || size > MAX_SOURCE} onClick={preview}>试运行</button>}
           <button type="button" className="button commit" disabled={busy || !passed}
             onClick={() => perform('保存中…', async () => {
               setPassed('');
               setViewing(false);
-              await save({ html: draft }, draft, passed);
+              await save({ files: changed }, passed);
             })}>保存为新版本</button>
         </footer>
         {confirmClose && <div className="decision"><span>放弃未保存的改动？</span>
@@ -246,7 +273,7 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
       </>}
       {panel === 'share' && catalog && <div className="share-body">
         <h3>{share ? '正在分享版本 ' + share.number : '分享当前版本 ' + base}</h3>
-        <p>拿到链接的人可以试用和查看这版网页的源码。聊天和已存数据不会分享，请先检查网页内容里有没有隐私。</p>
+        <p>{html ? '拿到链接的人可以试用，也能看到这版的源码' : '拿到链接的人可以看到'}{Object.keys(files.images).length > 0 && (html ? '和里面的图片' : '这一版的图片')}。聊天和已存数据不会分享，请先检查内容里有没有隐私。</p>
         {share && <>
           <div className="link-box">
             <input aria-label="分享链接" readOnly value={link} onFocus={(e) => e.currentTarget.select()} />
@@ -255,7 +282,7 @@ export function VersionDialog({ panel, url, base, html, shelf, readData, test, s
               catch { setError('请选中链接，手动复制。'); }
             }}>{copied ? '已复制' : '复制链接'}</button>
           </div>
-          <p>链接固定在版本 {share.number}。要换版本，请撤销后重新创建。撤销不会收回已经打开或保存的副本。</p>
+          <p>链接固定在版本 {share.number}。要换版本，请撤销后重新创建。撤销后网页和图片都打不开，但收不回别人已经打开或保存的副本。</p>
         </>}
         <footer>
           {share && <a href={link} target="_blank" rel="noopener noreferrer">查看分享页 ↗</a>}

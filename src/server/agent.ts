@@ -88,6 +88,7 @@ export async function work(desk: Desk, talker: Talker, messages: Message[], roun
         const change = lineChange(desk.tree.text[ENTRY] ?? '', html);
         desk.tree = copyTree(desk.tree);
         desk.tree.text[ENTRY] = html;
+        desk.emit({ t: 'file', step: step.id, path: ENTRY, at: 0, text: html });
         endStep(desk, step, change);
       } else note = reply.text.replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim().slice(0, 600);
       const problem = verify();

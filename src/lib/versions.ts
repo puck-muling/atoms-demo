@@ -1,5 +1,5 @@
-import { readTree, type Tree } from './files.ts';
-import { MAX_HTML } from './limits.ts';
+import { readTree, textPath, type Tree } from './files.ts';
+import { MAX_FILES, MAX_HTML, MAX_SOURCE } from './limits.ts';
 
 export const sources = {
   create: '首次制作', edit: '对话修改', repair: '自动修复', restore: '恢复历史', manual: '手动编辑', image: '生成图片',
@@ -9,7 +9,8 @@ export type Entry = { number: number; source: Source; at: number };
 export type Share = { number: number; token: string };
 export type Catalog = { versions: Entry[]; share: Share | null };
 export type Snapshot = { number: number; html: string; files: Tree };
-export type Change = { html: string } | { restore: number };
+/** 手动改的只带改过的文件，其余沿用当前版本。 */
+export type Change = { files: Record<string, string> } | { restore: number };
 export type Command =
   | { action: 'prepare'; base: number; change: Change }
   | { action: 'save'; base: number; change: Change; ticket: string; ok: true }
@@ -29,6 +30,18 @@ export const isSnapshot = (v: unknown): v is Snapshot =>
   record(v) && positive(v.number) && typeof v.html === 'string' && v.html.length <= MAX_HTML && readTree(v.files) !== null;
 export const isTicket = (v: unknown): v is { ticket: string } => record(v) && validToken(v.ticket);
 
+function readFiles(v: unknown): Record<string, string> | null {
+  if (!record(v)) return null;
+  const files = Object.entries(v);
+  if (!files.length || files.length > MAX_FILES) return null;
+  const clean: Record<string, string> = {};
+  for (const [path, content] of files) {
+    if (textPath(path) !== path || typeof content !== 'string' || !content.trim()) return null;
+    clean[path] = content;
+  }
+  return Object.values(clean).reduce((n, c) => n + c.length, 0) <= MAX_SOURCE ? clean : null;
+}
+
 export function parseCommand(v: unknown): Command | null {
   if (!record(v)) return null;
   const { action, base, token, ticket, change } = v;
@@ -36,9 +49,9 @@ export function parseCommand(v: unknown): Command | null {
   if (!positive(base)) return null;
   if (action === 'share') return { action, base };
   if (!record(change)) return null;
-  const { restore, html } = change;
-  const version = positive(restore) && restore < base && html === undefined ? { restore }
-    : restore === undefined && typeof html === 'string' && html.trim() && html.length <= MAX_HTML ? { html } : null;
+  const { restore, files: raw } = change;
+  const files = restore === undefined ? readFiles(raw) : null;
+  const version = positive(restore) && restore < base && raw === undefined ? { restore } : files ? { files } : null;
   if (!version) return null;
   if (action === 'prepare') return { action, base, change: version };
   if (action === 'save' && validToken(ticket) && v.ok === true) return { action, base, change: version, ticket, ok: true };
