@@ -100,7 +100,9 @@ export function RunCard({ run, live, previous, latest, busy, onRetry, onPick, im
         <div role="status">
           {run.kind === 'image' && run.steps.map((s) => s.image && <img key={s.id} className="shot" src={imageUrl(s.image)} alt={`生成的图片 ${s.target}`} />)}
           <p className="result">{live?.note || run.note || '做好了。'}</p>
-          <Sources run={run} />
+          {run.kind === 'build' && run.steps.some((s) => s.sources.length > 0) && (
+            <details className="looked"><summary>做的时候查过的网页</summary><Sources run={run} /></details>
+          )}
           <p className="by">版本 {run.resultVersion}{latest && run.kind === 'build' && '，可以直接用，记的数据会自动保存'}</p>
         </div>
       )}

@@ -9,7 +9,7 @@ const list = (v: unknown, max: number) =>
   Array.isArray(v) ? [...new Set(v.map((x) => text(x, max)).filter(Boolean))] : [];
 
 /** 超出字数时，在最后一个完整的句子处收住。 */
-function within(raw: unknown, max: number): string {
+export function within(raw: unknown, max: number): string {
   const full = typeof raw === 'string' ? raw.trim() : '';
   if (full.length <= max) return full;
   const cut = full.slice(0, max);
@@ -32,6 +32,11 @@ function parseObject(raw: string): Record<string, unknown> {
   }
   throw new PlanError('规划结果的格式不对');
 }
+
+/** 明摆着只是要图，又没提会变的事：不给搜索工具，免得模型白搜一次、白扣次数。 */
+export const justDrawing = (prompt: string) =>
+  /(?:画|生成|来).{0,14}(?:图|照片|相片|壁纸|头像|插画|海报)|^(?:请|帮我|给我|再)?画/.test(prompt)
+  && !/今天|今日|现在|最新|最近|实时|新闻|天气|价格|多少钱|查|搜/.test(prompt);
 
 /** 文件名由程序定：只留能用的字符，和已有的重名就加编号，不会盖掉旧图。 */
 function readPictures(raw: unknown, taken: string[]): Picture[] {

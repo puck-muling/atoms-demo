@@ -4,9 +4,9 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { peek, toAnthropic, toOpenAI, type Message } from '../src/server/protocol.ts';
-import { parsePlan } from '../src/server/plan.ts';
+import { justDrawing, parsePlan } from '../src/server/plan.ts';
 import { Cancelled } from '../src/server/models.ts';
-import { conversation } from '../src/server/agent.ts';
+import { conversation, plainNote } from '../src/server/agent.ts';
 import { deleteProject, projectImage, sharedImage } from '../src/server/harness.ts';
 import { checkImage } from '../src/server/images.ts';
 import { store } from '../src/server/store.ts';
@@ -43,6 +43,14 @@ test('协议：两种接口都带得回调用和结果，写坏的参数不原�
   assert.deepEqual(own.messages[2], { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: '甲' }, { type: 'tool_result', tool_use_id: 'b', content: '乙', is_error: true }] });
   const other = JSON.stringify(toAnthropic(messages, 'minimax-m3').messages[1]);
   assert.ok(!other.includes('thinking') && other.includes('"input":{"p":1}'));
+});
+
+test('说明：中文用户只看中文，去掉代码记号；用别的语言提的照留', () => {
+  assert.equal(plainNote('All done, `#1f9d55` it is.\n\n改完了：主色换成 `绿色`，**标题**也改了。', '换成绿色'), '改完了：主色换成 绿色，标题也改了。');
+  assert.equal(plainNote('All done.\n\nEnjoy.', 'make it green'), 'All done.\nEnjoy.');
+  assert.equal(plainNote('Done.', '换成绿色'), 'Done.');
+  const long = plainNote('改好了。'.repeat(100), '改');
+  assert.ok(long.length <= 200 && long.endsWith('。'));
 });
 
 test('协议：参数写到一半也能取出已经写好的文字', () => {
@@ -139,6 +147,8 @@ test('循环会停：同样的动作连着重复两次就停；最多 12 轮；�
     const { view } = await w.make('做个计数器');
     assert.equal(w.seen.filter((a) => !a.planning).length, 12);
     assert.equal(view.files!.text['scripts/app.js'], 'let n = 11;');
+    assert.match(view.runs[0].note, /做到步数上限先停下了/);
+    assert.match(results(w.seen.at(-1)!).at(-1)!, /还能再做 1 轮/);
   });
   // 改完再读同一个文件是正常的，不算重复。
   const read = { calls: [{ name: 'read_file', args: { path: 'scripts/app.js' } }] };
@@ -393,6 +403,17 @@ test('搜索：查不到、失败、次数用完都直说，不编；一次任�
     assert.match(store().stepsOf(none.runId)[0].note, /今天的 6 次搜索用完了/);
     assert.equal(calls, before);
   }, { LIMIT_SEARCH_PER_VISITOR: '6' });
+});
+
+test('规划：明摆着只要图就不给搜索工具，提到会变的事才给', async () => {
+  for (const yes of ['生成一张日出的照片', '画一只戴帽子的猫', '来一张雪山的壁纸', '帮我画个头像']) assert.ok(justDrawing(yes), yes);
+  for (const no of ['今天上海天气怎么样', '查一下最新的金价，画张图', '做个记账小工具', '日出是几点', '生成一张今天天气的海报']) assert.ok(!justDrawing(no), no);
+  await withWorld({ chat: () => IMAGE_PLAN }, async (w) => {
+    await w.say('生成一张日出的照片');
+    assert.equal(w.seen[0].body.tools, undefined);
+    await w.say('今天有什么新闻');
+    assert.equal(w.seen[1].body.tools.length, 1);
+  });
 });
 
 test('规划：图片的文件名由程序定，重名加编号，张数有上限', () => {

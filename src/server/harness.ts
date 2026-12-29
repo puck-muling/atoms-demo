@@ -14,7 +14,7 @@ import { HttpError, logError } from './errors.ts';
 import { readImage, removeImage, sweepImages } from './images.ts';
 import { Cancelled } from './models.ts';
 import { painted } from './picture.ts';
-import { parsePlan } from './plan.ts';
+import { justDrawing, parsePlan } from './plan.ts';
 import { codeMessages, planMessages, repairMessages, type Asked } from './prompts.ts';
 import { parallelCaps, quota, type Who } from './quota.ts';
 import { refusalText } from './refusal.ts';
@@ -280,7 +280,7 @@ async function decide(desk: Desk, current: Version | null): Promise<Verdict> {
   const asked = askedBefore(run);
   const messages = planMessages({ prompt: run.prompt, current, asked, talk: await conversation(desk, talker) });
   const now = { isEdit: !!current && ENTRY in current.tree.text, justAsked: !!asked, taken: Object.keys(current?.tree.images ?? {}) };
-  for (let searches = 0; ;) {
+  for (let searches = justDrawing(run.prompt) ? MAX_RUN_SEARCHES : 0; ;) {
     const reply = await talker.ask(messages, searches < MAX_RUN_SEARCHES ? [SEARCH] : [], (r) =>
       r.calls.length && searches < MAX_RUN_SEARCHES ? r : { verdict: parsePlan(r.text, now) });
     if ('verdict' in reply) return reply.verdict;

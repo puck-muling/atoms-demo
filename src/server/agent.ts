@@ -6,6 +6,7 @@ import type { ModeId, Step } from '../lib/types.ts';
 import { checkTree } from './check.ts';
 import type { ChatEvents } from './models.ts';
 import { conversationText, summaryMessages } from './prompts.ts';
+import { within } from './plan.ts';
 import { peek, type Message } from './protocol.ts';
 import { store } from './store.ts';
 import { CodeError, type Talker } from './talk.ts';
@@ -55,6 +56,17 @@ function watchWriting(desk: Desk): { live: ChatEvents; steps: Map<number, Step>;
   return { live, steps, drop };
 }
 
+/** 给用户看的说明：只留中文段落（用户用别的语言时照留），去掉代码记号。 */
+export function plainNote(raw: string, prompt: string): string {
+  const parts = raw.replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chinese = parts.filter((p) => /[\u4e00-\u9fff]/.test(p));
+  const kept = /[\u4e00-\u9fff]/.test(prompt) && chinese.length ? chinese : parts;
+  // 说明太长没人看，在一句话的结尾收住。
+  return within(kept.join('\n').replace(/\*\*|`/g, ''), 200);
+}
+/** 步数用完但东西能用：如实说，不装作都做完了。 */
+const STOPPED = '做到步数上限先停下了，现在这版检查和试运行都通过。要是有哪里没做到，接着说一句。';
+
 /** 让模型自己用工具把活干完，返回给用户的说明。文件都改在 desk.tree 上。 */
 export async function work(desk: Desk, talker: Talker, messages: Message[], rounds: number): Promise<string> {
   const began = copyTree(desk.tree);
@@ -90,7 +102,7 @@ export async function work(desk: Desk, talker: Talker, messages: Message[], roun
         desk.tree.text[ENTRY] = html;
         desk.emit({ t: 'file', step: step.id, path: ENTRY, at: 0, text: html });
         endStep(desk, step, change);
-      } else note = reply.text.replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim().slice(0, 600);
+      } else note = plainNote(reply.text, desk.run.prompt);
       const problem = verify();
       if (!problem) return note;
       if (nudges++ >= NUDGES) throw new CodeError(problem);
@@ -108,7 +120,9 @@ export async function work(desk: Desk, talker: Talker, messages: Message[], roun
       const started = repeats > 0 && writing.steps.get(index);
       if (started) endStep(desk, started, { state: 'failed', note: '和上一步重复，没有再做' });
       if (call.name === 'run_check' && !done.failed) clean = desk.tree;
-      messages.push({ role: 'tool', id: call.id, content: done.content, failed: done.failed });
+      const left = rounds - round - 1;
+      const hurry = left <= 3 && index === reply.calls.length - 1 ? `\n（还能再做 ${left} 轮，把没做完的一次改完，检查后就结束。）` : '';
+      messages.push({ role: 'tool', id: call.id, content: done.content + hurry, failed: done.failed });
     }
     // 连着重复两次，再问下去也是一样。
     if (repeats >= 2) break;
@@ -116,7 +130,7 @@ export async function work(desk: Desk, talker: Talker, messages: Message[], roun
   // 步数或时间用完：现在这份能用就用，不能用就说清楚。
   const problem = verify();
   if (problem) throw new CodeError(`步数用完了还没做好：${problem}`);
-  return '';
+  return STOPPED;
 }
 
 /** 这个项目到现在为止的完整对话。快装不下时，把最早的部分整理成摘要，并在步骤里写明。 */

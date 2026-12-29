@@ -32,7 +32,7 @@ const IMAGE = tool('generate_image', `生成一张图片存进 assets/，约 10 
   path: text('存成哪个文件，例如 assets/sunrise.jpg，只能是 assets/ 下的 .jpg'),
   ratio: { type: 'string', description: '宽高比，不写就是 16:9', enum: [...RATIOS] },
 }, ['prompt', 'path']);
-export const SEARCH = tool('web_search', `联网查实时信息，返回摘要和来源。每次任务最多 ${MAX_RUN_SEARCHES} 次。`, {
+export const SEARCH = tool('web_search', `联网查会随时间变的信息（天气、新闻、价格、比分、最新版本），返回摘要和来源。只有用户问的或要写进网页的内容离不开这类信息时才用；画图、做普通工具、算日期、常识都不要用。每次任务最多 ${MAX_RUN_SEARCHES} 次。`, {
   query: text('搜索词。不要带用户存的数据、姓名、电话这类隐私'),
 });
 const CHECK = tool('run_check', '检查所有文件：格式、脚本语法、引用的文件在不在。写完或改完后用。');
