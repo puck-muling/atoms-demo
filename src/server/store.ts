@@ -3,6 +3,7 @@ import { copyTree, readTree, sameTree, singlePage, type Tree } from '../lib/file
 import { isEntry, isShare, type Snapshot, type Source } from '../lib/versions.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_MODE, isMode } from '../lib/modes.ts';
 import { isStep } from '../lib/steps.ts';
 import type { AppData, Picture, Plan, ProjectSummary, RunView, SavedData, Step, TrialFailure } from '../lib/types.ts';
 import { dataFile, openDatabase, transaction, type Migration } from './database.ts';
@@ -173,12 +174,15 @@ function toStep(r: Row): Step | null {
   const step: unknown = { ...JSON.parse(r.detail as string), id: Number(r.id), state: r.state, started: Number(r.started) };
   return isStep(step) ? step : null;
 }
-/** 第三版留下的任务没有后来加的几项，补上默认值。 */
-const toRun = (r: Row) => ({
-  root: r.id, startedAt: 0, images: [], rounds: 0, repairs: 0,
-  ...JSON.parse(r.detail as string),
-  id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: toCandidate(r.candidate),
-}) as Run;
+/** 第三版留下的任务没有后来加的几项，补上默认值。第五版去掉了“标准”，以前用它做的按极速接着做。 */
+const toRun = (r: Row) => {
+  const run = {
+    root: r.id, startedAt: 0, images: [], rounds: 0, repairs: 0,
+    ...JSON.parse(r.detail as string),
+    id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: toCandidate(r.candidate),
+  } as Run;
+  return isMode(run.mode) ? run : { ...run, mode: DEFAULT_MODE };
+};
 /** 有单独一列的字段不重复写进 detail。 */
 const detailOf = ({ id: _i, projectId: _p, owner: _o, stage: _s, touchedAt: _t, candidate: _c, ...detail }: Run) => JSON.stringify(detail);
 

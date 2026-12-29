@@ -103,7 +103,7 @@ export function mountLight(root: HTMLElement, input: HTMLTextAreaElement) {
   side();
   return {
     receive, clear, side,
-    tempo(mode: ModeId) { scene.tempo({ fast: 1.35, standard: 1, deep: .62 }[mode]); },
+    tempo(mode: ModeId) { scene.tempo({ fast: 1.35, deep: .62 }[mode]); },
     destroy() { clear(); listeners.abort(); scene.destroy(); },
   };
 }

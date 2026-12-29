@@ -1,6 +1,6 @@
 import 'server-only';
 import { FALLBACK, MODEL_LABEL, modeOf } from '../lib/modes.ts';
-import type { ModelId, ModelUse, StepId, StreamEvent, Usage } from '../lib/types.ts';
+import type { LiveModelId, ModelUse, StepId, StreamEvent, Usage } from '../lib/types.ts';
 import { Cancelled, ModelError, streamChat, type ChatEvents, type ChatResult } from './models.ts';
 import { PlanError } from './plan.ts';
 import type { Message, ToolSpec } from './protocol.ts';
@@ -49,7 +49,7 @@ export async function waitFor<T>(runId: string, signal: AbortSignal, work: Promi
  * 和模型的一段对话。失败换一次备用模型，换了以后带着已经做完的部分接着做，不从头来。
  */
 export class Talker {
-  private use: ModelUse;
+  private use: ModelUse & { model: LiveModelId };
   private readonly run: Run;
   private readonly who: Who;
   private readonly step: StepId;
@@ -86,7 +86,7 @@ export class Talker {
   }
 
   private swap(reason: string): void {
-    const from: ModelId = this.use.model;
+    const from = this.use.model;
     const model = FALLBACK[from];
     if (model === 'deepseek-flash' && !store().getRun(this.run.id)?.usedDeepseek) {
       if (quota().charge(this.who, { deepseek: true })) {

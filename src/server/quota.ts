@@ -15,21 +15,21 @@ const fromEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);
   return Number.isInteger(value) && value > 0 ? value : fallback;
 };
-/** 每天的上限。不改代码也能用环境变量调整。 */
+/** 每天默认不限，只记用了多少。要临时限住某一项，设对应的环境变量，不用改代码。 */
 export const dailyCaps = (): Caps => ({
-  visitor: fromEnv('LIMIT_PER_VISITOR', 20),
-  ip: fromEnv('LIMIT_PER_IP', 40),
-  site: fromEnv('LIMIT_SITE', 150),
-  deepseek: fromEnv('LIMIT_DEEPSEEK', 10),
-  msg_visitor: fromEnv('LIMIT_MSG_PER_VISITOR', 60),
-  msg_ip: fromEnv('LIMIT_MSG_PER_IP', 120),
-  msg_site: fromEnv('LIMIT_MSG_SITE', 500),
-  image_visitor: fromEnv('LIMIT_IMAGE_PER_VISITOR', 10),
-  image_ip: fromEnv('LIMIT_IMAGE_PER_IP', 20),
-  image_site: fromEnv('LIMIT_IMAGE_SITE', 50),
-  search_visitor: fromEnv('LIMIT_SEARCH_PER_VISITOR', 20),
-  search_ip: fromEnv('LIMIT_SEARCH_PER_IP', 40),
-  search_site: fromEnv('LIMIT_SEARCH_SITE', 100),
+  visitor: fromEnv('LIMIT_PER_VISITOR', Infinity),
+  ip: fromEnv('LIMIT_PER_IP', Infinity),
+  site: fromEnv('LIMIT_SITE', Infinity),
+  deepseek: fromEnv('LIMIT_DEEPSEEK', Infinity),
+  msg_visitor: fromEnv('LIMIT_MSG_PER_VISITOR', Infinity),
+  msg_ip: fromEnv('LIMIT_MSG_PER_IP', Infinity),
+  msg_site: fromEnv('LIMIT_MSG_SITE', Infinity),
+  image_visitor: fromEnv('LIMIT_IMAGE_PER_VISITOR', Infinity),
+  image_ip: fromEnv('LIMIT_IMAGE_PER_IP', Infinity),
+  image_site: fromEnv('LIMIT_IMAGE_SITE', Infinity),
+  search_visitor: fromEnv('LIMIT_SEARCH_PER_VISITOR', Infinity),
+  search_ip: fromEnv('LIMIT_SEARCH_PER_IP', Infinity),
+  search_site: fromEnv('LIMIT_SEARCH_SITE', Infinity),
 });
 /** 同时在做的任务数上限。 */
 export const parallelCaps = () => ({
@@ -121,9 +121,11 @@ export class Quota {
     const day = today(this.clock());
     const keys = this.keys(who, day);
     const left = (...scopes: Scope[]) => Math.max(0, Math.min(...scopes.map((s) => this.caps[s] - this.count(day, s, keys[s]))));
+    // JSON 写不了无穷大，不限就给 null。
+    const shown = (n: number) => (n === Infinity ? null : n);
     return {
-      messages: left('msg_visitor', 'msg_ip', 'msg_site'),
-      builds: left('visitor', 'ip', 'site'),
+      messages: shown(left('msg_visitor', 'msg_ip', 'msg_site')),
+      builds: shown(left('visitor', 'ip', 'site')),
       fast: left('deepseek') > 0,
     };
   }

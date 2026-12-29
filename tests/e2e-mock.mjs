@@ -1,6 +1,7 @@
 // 用假模型走一遍真实界面：成功、失败、换备用、隔离、刷新。先 npm run build。
 // VIEW=phone 时用手机宽度走同一遍。第一个参数只跑名字里带这几个字的。
 import assert from 'node:assert/strict';
+import { MODES } from '../src/lib/modes.ts';
 import { workbench } from './workbench.mjs';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,8 +9,8 @@ import { join } from 'node:path';
 import { edit, launch, liveFrame, PHONE, pickMode, see, settle, startFromHome, text } from './browser.mjs';
 import { startApp, startMock, tempData } from './server.mjs';
 
-// 这里所有场景同时跑、又都来自同一个地址，先把次数上限放大。上限本身在 e2e-limits.mjs 里测。
-const loose = Object.fromEntries(['LIMIT_PER_IP', 'LIMIT_SITE', 'LIMIT_DEEPSEEK', 'PARALLEL_SITE', 'LIMIT_MSG_PER_IP', 'LIMIT_MSG_SITE'].map((k) => [k, '1000']));
+// 这里所有场景同时跑，先把同时任务数放大。次数默认不限，设了上限的情况在 e2e-limits.mjs 里测。
+const loose = { PARALLEL_SITE: '1000' };
 const mock = startMock(PHONE ? 4394 : 4399);
 const { calls } = mock;
 const shot = (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${PHONE ? '手机' : '电脑'}-${name}.png` });
@@ -33,19 +34,19 @@ const waiting = [];
 let free = 6;
 const slot = () => new Promise((go) => { if (free > 0) { free--; go(); } else waiting.push(go); });
 const release = () => { const next = waiting.shift(); if (next) next(); else free++; };
-async function scene(name, work) {
+async function scene(name, work, ms = 55_000) {
   if (only && !name.includes(only)) return;
   await slot();
-  try { await play(name, work); } finally { release(); }
+  try { await play(name, work, ms); } finally { release(); }
 }
-async function play(name, work) {
+async function play(name, work, ms) {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const began = Date.now();
   try {
-    await within(work(page, context), 55_000, '这个场景 55 秒没跑完');
+    await within(work(page, context), ms, `这个场景 ${ms / 1000} 秒没跑完`);
     assert.deepEqual(errors, [], '主页面有报错');
     log('通过', name, Date.now() - began);
   } catch (error) {
@@ -54,9 +55,9 @@ async function play(name, work) {
   await within(context.close(), 3000, '').catch(() => {});
 }
 const checkModes = async (page) => {
-  assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.dataset.time)), ['20 到 40 秒', '约 1 分钟', '2 到 5 分钟']);
-  assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.textContent)), ['极速', '标准', '深度思考']);
-  assert.equal(await page.$eval('.modes input:checked', (i) => i.parentElement.textContent), '标准', '默认仍是标准');
+  assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.dataset.time)), MODES.map((m) => m.time));
+  assert.deepEqual(await page.$$eval('.modes label', (els) => els.map((e) => e.textContent)), ['极速', '深度思考']);
+  assert.equal(await page.$eval('.modes input:checked', (i) => i.parentElement.textContent), '极速', '默认是极速');
 };
 /** 写代码时会自动切到代码，点回预览看。 */
 const openPreview = async (page) => {
@@ -87,7 +88,7 @@ async function breakIt(page, s, reason, timeout) {
 await Promise.all([
   // 最慢的先开始。
   scene('第三版：全屏、手改试跑、版本恢复、访客隔离和撤销', (page) => workbench(page, browser, base, shot)),
-  scene('失败不覆盖：两个模型都没回应', (page) => breakIt(page, '没回应', /15 秒没有开始输出/, 45_000)),
+  scene('失败不覆盖：两个模型都没回应', (page) => breakIt(page, '没回应', /停顿超过 30 秒/, 80_000), 110_000),
   scene('首页：点示例填入，空内容不能提交', async (page) => {
     await page.goto(base, { waitUntil: 'networkidle0' });
     const disabled = () => page.$eval('.composer button[type=submit]', (b) => b.disabled);
@@ -114,14 +115,14 @@ await Promise.all([
     assert.equal((await text(page, '.tools button')).filter((t) => t === '下载').length, 1);
     await see(page, '聊天');
     await page.click('.process summary');
-    assert.match((await text(page, '.process'))[0], /MiniMax M3/);
+    assert.match((await text(page, '.process'))[0], /DeepSeek Flash/);
     await page.click('.plan summary');
     assert.match((await text(page, '.plan'))[0], /刷新后数字还在/);
     await page.click('.process summary');
     await page.click('.plan summary');
     await see(page, '预览');
     assert.match(card, /多人同步/);
-    assert.match(card, /\d+ 步，用时 [\d.]+ 秒，MiniMax M3[\s\S]*做好了一个计数器。[\s\S]*版本 1/);
+    assert.match(card, /\d+ 步，用时 [\d.]+ 秒，DeepSeek Flash[\s\S]*做好了一个计数器。[\s\S]*版本 1/);
     assert.equal((await text(page, 'button')).filter((t) => t === '下载').length, 1);
     await shot(page, '做好了');
     assert.equal(await page.$('.code'), null, '写完应自动切到预览');
@@ -208,15 +209,15 @@ await Promise.all([
     await settle(page, 1);
     assert.deepEqual([count(true), count(false)], [1, 4], '重试只重做写代码');
   }),
-  scene('换备用：限流时换 DeepSeek，并写明', async (page) => {
+  scene('换备用：限流时换 M4，并写明', async (page) => {
     await startFromHome(page, base, make('限流'));
     const card = await settle(page, 1);
-    assert.match(card, /MiniMax M3 没做成（请求太多，被限流），已换 DeepSeek Flash/);
+    assert.match(card, /DeepSeek Flash 没做成（请求太多，被限流），已换 MiniMax M4/);
     assert.match(card, /做好了一个计数器。[\s\S]*版本 1/);
   }),
   scene('换备用：余额不足也能认出来', async (page) => {
     await startFromHome(page, base, make('余额'));
-    assert.match(await settle(page, 1), /余额不足），已换 DeepSeek Flash/);
+    assert.match(await settle(page, 1), /余额不足），已换 MiniMax M4/);
   }),
   scene('深度思考：显示正在思考', async (page) => {
     await startFromHome(page, base, make('正常'), '深度思考');
@@ -289,7 +290,7 @@ await Promise.all([
     await startFromHome(page, base, make('正常'));
     await settle(page, 1);
     await see(page, '聊天');
-    assert.match((await text(page, '.composer-note'))[0], /今天还能做 19 次/);
+    assert.doesNotMatch((await text(page, '.composer-note'))[0], /今天还能做|次数/, '默认不限次数，不提剩几次');
     assert.equal(await page.evaluate(() => document.cookie), '', '网页脚本读不到编号');
     const other = await (await browser.createBrowserContext()).newPage();
     await other.goto(page.url(), { waitUntil: 'networkidle0' });
@@ -330,15 +331,15 @@ await Promise.all([
     assert.equal(await page.$eval('.composer textarea', (t) => t.value), '日常开支');
     await edit(page, ' 场景:连问');
     const card = await settle(page, 2);
-    assert.match(card, /MiniMax M3 没做成（刚问过又接着问），已换 DeepSeek Flash/);
+    assert.match(card, /DeepSeek Flash 没做成（刚问过又接着问），已换 MiniMax M4/);
     assert.match(card, /做好了一个计数器。[\s\S]*版本 1/);
     const mine = calls.filter((c) => c.scene === '连问');
     for (const call of mine) assert.match(call.user, /【最初的要求】\n我想记账 场景:反问[\s\S]*主要记哪一类？[\s\S]*日常开支 场景:连问/);
-    assert.deepEqual(mine.map((c) => [c.planning, c.model]), [[true, 'MiniMax-M3'], [true, 'deepseek-flash'], [false, 'MiniMax-M3']]);
+    assert.deepEqual(mine.map((c) => [c.planning, c.model]), [[true, 'deepseek-flash'], [true, 'MiniMax-M4'], [false, 'deepseek-flash']]);
   }),
   scene('判断：缺种类换备用；又问又做，先答再做；做好后提问不改版本', async (page) => {
     await startFromHome(page, base, make('缺种类'));
-    assert.match(await settle(page, 1), /没有说明要回答还是要做），已换 DeepSeek Flash[\s\S]*做好了一个计数器。[\s\S]*版本 1/);
+    assert.match(await settle(page, 1), /没有说明要回答还是要做），已换 MiniMax M4[\s\S]*做好了一个计数器。[\s\S]*版本 1/);
     await edit(page, '能改颜色吗，顺便改一下 场景:边答边做');
     assert.match(await settle(page, 2), /先回答你：可以。[\s\S]*做好了一个计数器。[\s\S]*版本 2/);
     const frame = await liveFrame(page);
@@ -523,7 +524,7 @@ await Promise.all([
     await settle(page, 2);
     assert.equal(await page.$('.stale'), null, '做好后提示消失');
     assert.deepEqual(await text(page, '.version'), ['版本 2']);
-    // 在这个项目里换过模式，新建时仍从默认的标准开始。
+    // 在这个项目里换过模式，新建时仍从默认的极速开始。
     await see(page, '聊天');
     await pickMode(page, '深度思考');
     await page.click('.new');
@@ -532,7 +533,7 @@ await Promise.all([
     await page.waitForSelector('.projects li');
     assert.match((await text(page, '.projects li'))[0], /版本 2/, '原来的项目还在');
     await checkModes(page);
-    for (const [name, model] of [['极速', /DeepSeek Flash/], ['深度思考', /MiniMax M4/], ['标准', /MiniMax M3/]]) {
+    for (const [name, model] of [['极速', /DeepSeek Flash/], ['深度思考', /MiniMax M4/]]) {
       await pickMode(page, name);
       await page.waitForFunction((n) => document.querySelector('.modes input:checked').parentElement.textContent === n, { timeout: 3000 }, name);
       assert.match((await text(page, '.composer-note'))[0], model);
@@ -613,7 +614,7 @@ await Promise.all([
     await settle(page, 1);
     await see(page, '聊天');
     await page.waitForFunction(() => document.querySelector('.composer button[type=submit]').textContent === '今天的制作次数用完了，还能聊天');
-    assert.match((await text(page, '.composer-note'))[0], /制作次数明天 0 点（北京时间）恢复。今天还能发 59 条消息/);
+    assert.match((await text(page, '.composer-note'))[0], /制作次数明天 0 点（北京时间）恢复。还能接着聊天/);
     await shot(page, '制作次数用完');
     await edit(page, '讲个笑话 场景:闲聊');
     assert.match(await settle(page, 2), /小明问/);
@@ -651,7 +652,7 @@ await Promise.all([
     assert.ok(await wide() <= 0, '首页');
     await startFromHome(page, base, make('慢'));
     await page.waitForSelector('.spent', { timeout: 15_000 });
-    assert.match((await text(page, '.spent'))[0], /已用 \d+ 秒，标准模式做一个约 1 分钟/);
+    assert.match((await text(page, '.spent'))[0], new RegExp(`已用 \\d+ 秒，极速模式做一个${MODES[0].time}`));
     await shot(page, '生成中');
     await settle(page, 1);
     assert.ok(await wide() <= 0, '工作台');

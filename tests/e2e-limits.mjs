@@ -1,4 +1,4 @@
-// 只走接口，不开浏览器：访客隔离、每天的消息和制作次数、同时任务数、重启后次数还在。上限用默认值。
+// 只走接口，不开浏览器：访客隔离、同时任务数、默认不限次数，以及设了上限以后拦得住、重启后次数还在。
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,7 +7,10 @@ import { uuid, Visitor as Base } from './visitor.mjs';
 
 const dir = tempData();
 const mock = startMock(4398);
-const env = { DATA_DIR: dir, TRUST_PROXY: '1' };
+const env = {
+  DATA_DIR: dir, TRUST_PROXY: '1', LIMIT_PER_VISITOR: '20', LIMIT_PER_IP: '40', LIMIT_SITE: '150',
+  LIMIT_MSG_PER_VISITOR: '60', LIMIT_MSG_PER_IP: '120', LIMIT_MSG_SITE: '500',
+};
 let app = await startApp(4313, mock.url, env);
 const { check, finish } = checker();
 class Visitor extends Base { constructor(ip) { super(() => app.base, ip); } }
@@ -61,7 +64,7 @@ await check('反问：同一条反问同时答三遍、反复提交写代码，�
   const v = new Visitor('10.0.4.1');
   const { id } = await v.make('反问');
   const before = await v.me();
-  const start = () => ({ runId: uuid(), prompt: '日常开支 场景:只做一次', mode: 'standard' });
+  const start = () => ({ runId: uuid(), prompt: '日常开支 场景:只做一次', mode: 'fast' });
   const starts = [start(), start(), start()];
   const answers = await Promise.all(starts.map((s) => v.call(`/api/projects/${id}/plan`, s)));
   assert.deepEqual(answers.map((r) => r.status).sort(), [200, 409, 409]);
@@ -138,28 +141,6 @@ await check('每人 60 条消息：第 61 条被拦，提示写明', async () =>
   assert.match((await new Visitor('10.0.5.1').open('闲聊')).body.error, /你所在的网络今天已经发了 120 条消息/);
 });
 
-await check('DeepSeek 每天 10 个任务：含极速、备用和回答，用完后极速关闭、标准照常', async () => {
-  const v = (i) => new Visitor(`10.0.2.${i}`);
-  const swapped = await v(0).make('限流');
-  assert.equal(swapped.last.stage, 'done');
-  assert.equal(swapped.last.models.code.model, 'deepseek-flash');
-  assert.equal((await v(1).make('闲聊', 'fast')).last.models.plan.model, 'deepseek-flash');
-  for (let i = 2; i <= 9; i++) assert.equal((await v(i).make('正常', 'fast')).last.stage, 'done', `第 ${i} 个极速`);
-  const late = v(20);
-  const fresh = await late.me();
-  assert.equal(fresh.fast, false);
-  const over = await late.open('正常', 'fast');
-  assert.equal(over.status, 429);
-  assert.match(over.body.error, /极速今天的次数用完了，换成标准或深度思考/);
-  assert.deepEqual(await late.me(), fresh, '被拦的不扣次数');
-  const used = deepseekCalls();
-  assert.equal((await late.make()).last.stage, 'done');
-  const noBackup = await late.make('限流');
-  assert.equal(noBackup.last.stage, 'failed');
-  assert.match(noBackup.last.error, /备用模型今天的次数也用完了/);
-  assert.equal(deepseekCalls(), used, '名额用完后不能再调 DeepSeek');
-});
-
 await check('全站 150 次制作：用完后谁都不能再做，还能聊天', async () => {
   let next = 0;
   let full = 0;
@@ -181,7 +162,7 @@ await check('重启：次数不清零', async () => {
   app = await startApp(4313, mock.url, env);
   app.output.unshift(...output);
   assert.deepEqual(await a.me(), before);
-  assert.deepEqual([before.builds, before.fast], [0, false]);
+  assert.equal(before.builds, 0);
   assert.match((await new Visitor('10.9.9.9').make()).last.error, /全站的制作次数用完了/);
 });
 
@@ -193,6 +174,45 @@ await check('记录和日志：没有密钥、访客编号、IP；日志和次�
     assert.ok(!read('').includes(value) && !logs.includes(value), name);
   }
   assert.ok(!read('usage.db').includes('计数器') && !logs.includes('计数器'), '用户内容');
+});
+
+await check('DeepSeek 限 10 个任务：含极速、备用和回答，用完后极速关闭、深度思考照常', async () => {
+  await app.stop();
+  app = await startApp(4313, mock.url, { DATA_DIR: tempData(), TRUST_PROXY: '1', LIMIT_DEEPSEEK: '10' });
+  const v = (i) => new Visitor(`10.0.2.${i}`);
+  const swapped = await v(0).make('深度限流', 'deep');
+  assert.equal(swapped.last.stage, 'done');
+  assert.equal(swapped.last.models.code.model, 'deepseek-flash');
+  assert.equal((await v(1).make('闲聊')).last.models.plan.model, 'deepseek-flash');
+  for (let i = 2; i <= 9; i++) assert.equal((await v(i).make()).last.stage, 'done', `第 ${i} 个极速`);
+  const late = v(20);
+  const fresh = await late.me();
+  assert.equal(fresh.fast, false);
+  const over = await late.open('正常');
+  assert.equal(over.status, 429);
+  assert.match(over.body.error, /极速今天的次数用完了，换成深度思考/);
+  assert.deepEqual(await late.me(), fresh, '被拦的不扣次数');
+  const used = deepseekCalls();
+  assert.equal((await late.make('正常', 'deep')).last.stage, 'done');
+  const noBackup = await late.make('深度限流', 'deep');
+  assert.equal(noBackup.last.stage, 'failed');
+  assert.match(noBackup.last.error, /备用模型今天的次数也用完了/);
+  assert.equal(deepseekCalls(), used, '名额用完后不能再调 DeepSeek');
+});
+
+await check('默认不限：同一个人连发 130 条、做 45 次都不拦；旧页面还传“标准”时按极速做', async () => {
+  await app.stop();
+  app = await startApp(4313, mock.url, { DATA_DIR: tempData(), TRUST_PROXY: '1' });
+  const v = new Visitor('10.0.3.1');
+  assert.deepEqual(await v.me(), { messages: null, builds: null, fast: true });
+  const { id } = await v.make('闲聊');
+  for (let i = 0; i < 129; i++) assert.equal((await v.say(id, '闲聊')).last.stage, 'replied', `第 ${i + 2} 条`);
+  // 每人最多存 30 个项目，所以在同一个项目里接着改。
+  const made = await v.make();
+  for (let i = 0; i < 44; i++) assert.equal((await v.say(made.id, '正常')).last.stage, 'done', `第 ${i + 2} 次`);
+  assert.deepEqual(await v.me(), { messages: null, builds: null, fast: true });
+  const old = await v.make('正常', 'standard');
+  assert.deepEqual([old.last.stage, old.last.mode, old.last.models.code.model], ['done', 'fast', 'deepseek-flash']);
 });
 
 await app.stop();

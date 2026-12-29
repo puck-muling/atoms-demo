@@ -11,7 +11,7 @@ export const refusalText = (what: Scope): string => {
     visitor: `你今天的 ${caps.visitor} 次制作用完了，${TOMORROW}。还能接着聊天和提问。`,
     ip: `你所在的网络今天已经做了 ${caps.ip} 次，${TOMORROW}。还能接着聊天和提问。`,
     site: `今天全站的制作次数用完了，${TOMORROW}。还能接着聊天和提问。`,
-    deepseek: '极速今天的次数用完了，换成标准或深度思考再试。',
+    deepseek: '极速今天的次数用完了，换成深度思考再试。',
     image_visitor: `你今天的 ${caps.image_visitor} 张图片用完了，${TOMORROW}。`,
     image_ip: `你所在的网络今天已经画了 ${caps.image_ip} 张图，${TOMORROW}。`,
     image_site: `今天全站的生图次数用完了，${TOMORROW}。`,

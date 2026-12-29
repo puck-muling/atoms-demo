@@ -13,9 +13,9 @@ import { useAllowance } from './useAllowance';
 const REPO = 'https://github.com/puck-muling/atoms-demo';
 const QUICK = ['做个记账小工具', '生成一张日出的照片', '做个倒数日'];
 const EXAMPLES = [
-  { name: '记账小工具', said: '做个记账小工具', took: '标准模式，用时 38 秒' },
-  { name: '番茄钟', said: '你给我做一个番茄钟出来，我看一下。', took: '标准模式，用时 27 秒' },
-  { name: '倒数日', said: '做一个倒数日小工具：能加多个日子，显示还有几天', took: '极速模式，用时 17 秒。后来又说“主色改成绿色”，16 秒改好' },
+  { name: '记账小工具', said: '做个记账小工具', took: '用时 38 秒' },
+  { name: '番茄钟', said: '你给我做一个番茄钟出来，我看一下。', took: '用时 27 秒' },
+  { name: '倒数日', said: '做一个倒数日小工具：能加多个日子，显示还有几天', took: '用时 17 秒。后来又说“主色改成绿色”，16 秒改好' },
 ];
 
 function Demo({ name, html }: { name: string; html: string }) {

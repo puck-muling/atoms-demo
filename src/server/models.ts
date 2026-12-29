@@ -1,12 +1,10 @@
 import 'server-only';
-import type { ModelId } from '../lib/types.ts';
-import { parseArgs, toAnthropic, toOpenAI, toolsAnthropic, toolsOpenAI, type Block, type Message, type Native, type ToolCall, type ToolSpec } from './protocol.ts';
+import type { LiveModelId } from '../lib/types.ts';
+import { allOwn, parseArgs, toAnthropic, toOpenAI, toolsAnthropic, toolsOpenAI, type Block, type Message, type Native, type ToolCall, type ToolSpec } from './protocol.ts';
 import { apiKey, type Provider } from './secrets.ts';
 
 export type Limits = {
-  /** 多久没有第一段正文算失败；null 表示不单独限制（思考模型用）。 */
-  firstMs: number | null;
-  /** 停顿多久算失败。 */
+  /** 停顿多久算失败。思考也算有动静。 */
   idleMs: number;
   /** 整步最多多久。 */
   totalMs: number;
@@ -24,31 +22,26 @@ type Spec = {
 const minimax = () => process.env.MINIMAX_BASE_URL || 'https://api.minimax.cn';
 const deepseek = () => process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com';
 export const BASE = { minimax, deepseek };
-const QUICK: Limits = { firstMs: 15_000, idleMs: 20_000, totalMs: 120_000 };
-const MAX_TOKENS = 32_768;
+const THINK = { thinking: { type: 'enabled' }, reasoning_effort: 'low' };
+/** 思考也占这个数，所以留得比成品长得多。 */
+const MAX_TOKENS = 65_536;
 
-const SPECS: Record<ModelId, Spec> = {
-  'minimax-m3': {
-    provider: 'minimax',
-    url: () => `${minimax()}/v1/chat/completions`,
-    protocol: 'openai',
-    body: { model: 'MiniMax-M3', thinking: { type: 'disabled' }, max_tokens: MAX_TOKENS, stream_options: { include_usage: true } },
-    limits: QUICK,
-  },
+/** 两个模型都开着思考。强度都用 low：够把布局想清楚，又不至于等太久。 */
+const SPECS: Record<LiveModelId, Spec> = {
   'minimax-m4': {
     provider: 'minimax',
     url: () => `${minimax()}/anthropic/v1/messages`,
     protocol: 'anthropic',
     headers: { 'anthropic-version': '2023-06-01' },
-    body: { model: 'MiniMax-M4', thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, max_tokens: MAX_TOKENS * 2 },
-    limits: { firstMs: null, idleMs: 30_000, totalMs: 480_000 },
+    body: { model: 'MiniMax-M4', thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, max_tokens: MAX_TOKENS },
+    limits: { idleMs: 30_000, totalMs: 480_000 },
   },
   'deepseek-flash': {
     provider: 'deepseek',
     url: () => `${deepseek()}/chat/completions`,
     protocol: 'openai',
-    body: { model: 'deepseek-flash', thinking: { type: 'disabled' }, max_tokens: MAX_TOKENS, stream_options: { include_usage: true } },
-    limits: QUICK,
+    body: { model: 'deepseek-flash', ...THINK, max_tokens: MAX_TOKENS, stream_options: { include_usage: true } },
+    limits: { idleMs: 30_000, totalMs: 240_000 },
   },
 };
 
@@ -77,7 +70,7 @@ export type ChatEvents = {
 const ID = /^[\w-]{1,128}$/;
 
 export async function streamChat(
-  model: ModelId,
+  model: LiveModelId,
   messages: Message[],
   on: ChatEvents,
   signal: AbortSignal,
@@ -100,9 +93,6 @@ export async function streamChat(
 
   const sec = (ms: number) => Math.round(ms / 1000);
   const total = setTimeout(() => stop(new ModelError(`超过 ${sec(limits.totalMs)} 秒还没做完`)), limits.totalMs);
-  const first = limits.firstMs === null
-    ? undefined
-    : setTimeout(() => stop(new ModelError(`${sec(limits.firstMs!)} 秒没有开始输出`)), limits.firstMs);
   let idle: ReturnType<typeof setTimeout> | undefined;
   const touch = () => {
     clearTimeout(idle);
@@ -112,11 +102,11 @@ export async function streamChat(
 
   let text = '';
   let finish = '';
+  /** DeepSeek 的思考内容。带工具时下一轮要原样带回去，缺了会被拒收。 */
+  let thought = '';
   const usage = { input: 0, output: 0 };
   const push = (piece: string) => {
     if (!piece) return;
-    clearTimeout(first);
-    // 普通模式只有正文才算有进展；思考模式任何返回都算。
     touch();
     text += piece;
     on.delta?.(piece);
@@ -127,7 +117,6 @@ export async function streamChat(
   /** 工具调用也算有进展：只调工具、不说话，是正常的回复。 */
   const pushCall = (index: number, piece: { id?: unknown; name?: unknown; args?: unknown }) => {
     if (!Number.isSafeInteger(index) || index < 0 || index > 63) throw new ModelError('返回的格式不对');
-    clearTimeout(first);
     touch();
     const call = (calls[index] ??= { id: '', name: '', args: '' });
     if (typeof piece.id === 'string' && piece.id) call.id = piece.id;
@@ -137,11 +126,13 @@ export async function streamChat(
   };
 
   const readOpenAI = (d: any) => {
-    const code = d.base_resp?.status_code;
-    if (code) throw new ModelError(minimaxReason(code), BUSY_CODES.has(code));
     if (d.error) throw new ModelError('服务返回错误');
     const choice = d.choices?.[0];
-    if (choice?.delta?.reasoning_content) on.thinking?.();
+    if (choice?.delta?.reasoning_content) {
+      touch();
+      thought += choice.delta.reasoning_content;
+      on.thinking?.();
+    }
     push(choice?.delta?.content ?? '');
     for (const c of choice?.delta?.tool_calls ?? []) {
       pushCall(c.index ?? Math.max(0, calls.length - 1), { id: c.id, name: c.function?.name, args: c.function?.arguments });
@@ -196,7 +187,9 @@ export async function streamChat(
       body: JSON.stringify({
         ...spec.body,
         stream: true,
-        ...(spec.protocol === 'openai' ? { messages: toOpenAI(messages) } : toAnthropic(messages, model)),
+        ...(spec.protocol === 'openai' ? { messages: toOpenAI(messages, model) } : toAnthropic(messages, model)),
+        // 中途从别的模型接手时，前几轮的思考补不出来，带着工具会被拒收，这一段就不开思考。
+        ...(model === 'deepseek-flash' && tools.length && !allOwn(messages, model) && { thinking: { type: 'disabled' }, reasoning_effort: undefined }),
         ...(tools.length && { tools: spec.protocol === 'openai' ? toolsOpenAI(tools) : toolsAnthropic(tools) }),
       }),
       signal: abort.signal,
@@ -226,7 +219,6 @@ export async function streamChat(
     throw new ModelError(text || calls.length ? '输出中途断开' : '连接不上');
   } finally {
     clearTimeout(total);
-    clearTimeout(first);
     clearTimeout(idle);
     signal.removeEventListener('abort', onCancel);
     abort.abort();
@@ -243,7 +235,7 @@ export async function streamChat(
     if (!ID.test(call.id) || seen.has(call.id)) call.id = `call_${crypto.randomUUID().replaceAll('-', '')}`;
     seen.add(call.id);
   }
-  if (spec.protocol === 'openai') return { text, calls: asked, usage };
+  if (spec.protocol === 'openai') return { text, calls: asked, native: { model, blocks: [{ type: 'thinking', thinking: thought, signature: '' }] }, usage };
   let n = 0;
   const kept = blocks.filter((b): b is Block => !!b && !(b.type === 'text' && !b.text)).map((b): Block => {
     if (b.type !== 'tool_use') return b;
@@ -267,15 +259,4 @@ function httpReason(status: number): string {
   if (status === 429) return '请求太多，被限流';
   if (status === 529 || status === 503) return '服务太忙';
   return `服务出错（${status}）`;
-}
-
-/** 明确没有受理、等一会儿就能再试的错误码。套餐用完（2056）不在里面。 */
-const BUSY_CODES = new Set([1002, 1039, 1041, 2045, 2046, 2047, 2062, 2064]);
-
-function minimaxReason(code: number): string {
-  if (code === 1004 || code === 2049) return '密钥无效';
-  if (code === 1008) return '余额不足';
-  if (code === 2064) return '服务太忙';
-  if (code === 2056 || BUSY_CODES.has(code)) return '请求太多，被限流';
-  return `服务出错（${code}）`;
 }

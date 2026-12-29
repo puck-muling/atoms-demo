@@ -132,7 +132,7 @@ await check('试运行：自动修两次、修不好不再修、重复上报不�
     const opened = await a.open(scene);
     const path = `/api/projects/${opened.body.id}`;
     const runId = (await a.project(opened.body.id)).runs[0].id;
-    await a.call(`${path}/plan`, { runId, mode: 'standard' });
+    await a.call(`${path}/plan`, { runId, mode: 'fast' });
     let { candidate } = await a.call(`${path}/code`, { runId });
     const fix = async () => { const r = await a.call(`${path}/repair`, { runId }); candidate = r.candidate ?? candidate; return r; };
     const end = async (body, mark = candidate) => {
@@ -187,7 +187,7 @@ await check('自动修复：修好不扣消息和制作次数，修的时候重�
   const opened = await v.open('修好');
   const pid = opened.body.id;
   const runId = (await v.project(pid)).runs[0].id;
-  await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'standard' });
+  await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'fast' });
   await go(pid, 'code', { runId });
   assert.equal((await v.trial(pid, runId, mark, { ok: false, kind: 'runtime', error: 'missingFunction' })).body.runs[0].stage, 'repairing');
   assert.equal((await go(pid, 'repair', { runId })).last.stage, 'trial');
@@ -197,7 +197,7 @@ await check('自动修复：修好不扣消息和制作次数，修的时候重�
   const opened2 = await v.open('修的时候慢');
   const pid2 = opened2.body.id;
   const runId2 = (await v.project(pid2)).runs[0].id;
-  await v.call(`/api/projects/${pid2}/plan`, { runId: runId2, mode: 'standard' });
+  await v.call(`/api/projects/${pid2}/plan`, { runId: runId2, mode: 'fast' });
   await go(pid2, 'code', { runId: runId2 });
   await v.trial(pid2, runId2, mark, { ok: false, kind: 'runtime', error: 'missingFunction' });
   const cut = v.call(`/api/projects/${pid2}/repair`, { runId: runId2 }).catch(() => {});
@@ -211,7 +211,7 @@ await check('自动修复：修好不扣消息和制作次数，修的时候重�
   assert.equal(db.prepare('SELECT count(*) AS n FROM runs WHERE candidate IS NOT NULL').get().n, 0);
   db.close();
   // 重试：重新写代码、触发修复并最终做成，制作次数不重复扣。
-  await v.call(`/api/projects/${pid2}/plan`, { runId: uuid(), retryOf: runId2, mode: 'standard' });
+  await v.call(`/api/projects/${pid2}/plan`, { runId: uuid(), retryOf: runId2, mode: 'fast' });
   const retryRunId = (await v.project(pid2)).runs.at(-1).id;
   await go(pid2, 'code', { runId: retryRunId });
   await v.trial(pid2, retryRunId, mark, { ok: false, kind: 'runtime', error: 'missingFunction' });
@@ -259,7 +259,7 @@ await check('第四版：生图中途断开、服务重启，都不重复提交�
   const start = async () => {
     const pid = (await v.open('画图慢')).body.id;
     const runId = (await v.project(pid)).runs[0].id;
-    await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'standard' });
+    await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'fast' });
     const leave = new AbortController();
     const job = fetch(`${app.base}/api/projects/${pid}/code`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', cookie: v.cookie, 'x-real-ip': v.ip }, body: JSON.stringify({ runId }) }).then((r) => r.text()).catch(() => {});
     await new Promise((r) => setTimeout(r, 700));
@@ -296,7 +296,7 @@ await check('重启：没做完的标成中断，重试接着做，制作次数�
   const opened = await v.open('慢');
   const path = `/api/projects/${opened.body.id}`;
   const runId = (await v.project(opened.body.id)).runs[0].id;
-  await v.call(`${path}/plan`, { runId, mode: 'standard' });
+  await v.call(`${path}/plan`, { runId, mode: 'fast' });
   const cut = v.call(`${path}/code`, { runId }).catch(() => {});
   await new Promise((r) => setTimeout(r, 1500));
   const before = await v.me();

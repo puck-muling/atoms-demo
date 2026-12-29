@@ -60,6 +60,9 @@ async function answer(req: IncomingMessage, res: ServerResponse, script: Script,
   const reply = script.chat?.(asked) ?? { text: '好' };
   if (reply.wait) await pause(reply.wait);
   if (reply.status) return json(res, reply.status, {});
+  // 和真的一样：开着思考又带工具时，之前哪一轮的思考没带回来就拒收。
+  const thinks = !anthropic && body.thinking?.type === 'enabled';
+  if (thinks && body.tools && rest.some((m: any) => m.role === 'assistant' && typeof m.reasoning_content !== 'string')) return json(res, 400, {});
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (o: object) => res.write(`data: ${JSON.stringify(o)}\n\n`);
   const calls = (reply.calls ?? []).map((c, i) => ({ id: c.id ?? `call_${seen.length}_${i}`, name: c.name, args: typeof c.args === 'string' ? c.args : JSON.stringify(c.args) }));
@@ -79,6 +82,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, script: Script,
     }
     send({ type: 'message_delta', delta: { stop_reason: calls.length ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 3 } });
   } else {
+    if (thinks) ['想', '一想'].forEach((s) => send({ choices: [{ delta: { reasoning_content: s } }] }));
     if (reply.text) send({ choices: [{ delta: { content: reply.text } }] });
     calls.forEach((c, index) => {
       send({ choices: [{ delta: { tool_calls: [{ index, id: c.id, type: 'function', function: { name: c.name, arguments: '' } }] } }] });
@@ -111,7 +115,7 @@ function makeWorld(dir: string, seen: Asked[]) {
     steps: (id: string) => store().stepsOf(id).map((s) => `${s.kind}:${s.state}${s.target ? `:${s.target}` : ''}`),
     /** 提一句要求，做到规划和写代码结束。 */
     async say(prompt: string, project?: string, more: { mode?: ModeId; retryOf?: string; signal?: AbortSignal } = {}) {
-      const mode = more.mode ?? 'standard';
+      const mode = more.mode ?? 'fast';
       const pid = project ?? createProject(prompt, mode, who);
       const runId = project ? crypto.randomUUID() : store().listRuns(pid)[0].id;
       await runPlan(pid, who, { runId, mode, prompt, retryOf: more.retryOf }, emit, live());

@@ -99,8 +99,8 @@ const verdict = (scene, vendor, isEdit) => {
   if (scene === '闲聊') return ANSWER;
   if (['画图', '画图慢', '画不成', '画不明'].includes(scene)) return PICTURE;
   if (scene === '查一下') return JSON.stringify({ kind: 'answer', reply: '今天青岛大约 07:08 日出。', suggestions: [] });
-  if (scene === '反问' || (scene === '连问' && vendor === 'minimax')) return ASK;
-  if (scene === '缺种类' && vendor === 'minimax') return plan(isEdit).replace('"kind":"build",', '');
+  if (scene === '反问' || (scene === '连问' && vendor === 'deepseek')) return ASK;
+  if (scene === '缺种类' && vendor === 'deepseek') return plan(isEdit).replace('"kind":"build",', '');
   if (scene === '边答边做') return plan(isEdit).replace('"reply":""', '"reply":"先回答你：可以。"');
   return plan(isEdit);
 };
@@ -138,11 +138,12 @@ createServer(async (req, res) => {
 
   if (scene.startsWith('画')) mood = scene;
 
-  if (scene === '限流' && vendor === 'minimax') return res.writeHead(429).end('{}');
-  if (scene === '余额' && vendor === 'minimax') {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ choices: null, base_resp: { status_code: 1008, status_msg: 'x' } }));
-  }
+  // 和真的一样：开着思考又带工具时，之前哪一轮的思考没带回来就拒收。
+  const thinks = !anthropic && body.thinking?.type === 'enabled';
+  if (thinks && body.tools && body.messages.some((m) => m.role === 'assistant' && typeof m.reasoning_content !== 'string')) return res.writeHead(400).end('{}');
+  if (scene === '限流' && vendor === 'deepseek') return res.writeHead(429).end('{}');
+  if (scene === '深度限流' && vendor === 'minimax') return res.writeHead(429).end('{}');
+  if (scene === '余额' && vendor === 'deepseek') return res.writeHead(402).end('{}');
   if (scene === '全挂' && !planning) return res.writeHead(500).end('{}');
   if (scene === '没回应' && !planning) { await sleep(60_000); return res.destroy(); }
 
@@ -157,6 +158,7 @@ createServer(async (req, res) => {
     const rounds = scene === '久想' && !planning ? Number(process.env.LONG_MS || 460_000) / 250 : 8;
     for (let i = 0; i < rounds; i++) { send({ type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '想' } }); await sleep(250); }
   }
+  if (thinks) for (let i = 0; i < 3; i++) { send({ choices: [{ delta: { reasoning_content: '想' } }] }); await sleep(30); }
   if (scene === '断流' && !planning) { text('<app_html>\n<!DOCTYPE html><html><body>写到一半'); await sleep(100); return res.destroy(); }
 
   // 工具调用：一段一段地写参数，和真模型一样。

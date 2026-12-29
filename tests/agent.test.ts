@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { peek, toAnthropic, toOpenAI, type Message } from '../src/server/protocol.ts';
+import { allOwn, peek, toAnthropic, toOpenAI, type Message } from '../src/server/protocol.ts';
 import { justDrawing, parsePlan } from '../src/server/plan.ts';
 import { Cancelled } from '../src/server/models.ts';
 import { conversation, plainNote } from '../src/server/agent.ts';
@@ -34,15 +34,18 @@ test('协议：两种接口都带得回调用和结果，写坏的参数不原�
     { role: 'tool', id: 'a', content: '甲', failed: false }, { role: 'tool', id: 'b', content: '乙', failed: true },
     { role: 'user', content: '接着' },
   ];
-  assert.deepEqual(toOpenAI(messages).slice(2), [
+  assert.deepEqual(toOpenAI(messages, 'deepseek-flash').slice(2), [
     { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'x', arguments: '{"p":1}' } }, { id: 'b', type: 'function', function: { name: 'y', arguments: '{}' } }] },
     { role: 'tool', tool_call_id: 'a', content: '甲' }, { role: 'tool', tool_call_id: 'b', content: '乙' }, { role: 'user', content: '接着' },
   ]);
   const own = toAnthropic(messages, 'minimax-m4');
   assert.deepEqual([own.system, own.messages[1]], ['s', { role: 'assistant', content: blocks }]);
   assert.deepEqual(own.messages[2], { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: '甲' }, { type: 'tool_result', tool_use_id: 'b', content: '乙', is_error: true }] });
-  const other = JSON.stringify(toAnthropic(messages, 'minimax-m3').messages[1]);
+  const other = JSON.stringify(toAnthropic(messages, 'deepseek-flash').messages[1]);
   assert.ok(!other.includes('thinking') && other.includes('"input":{"p":1}'));
+  assert.equal(allOwn(messages, 'minimax-m4') && !allOwn(messages, 'deepseek-flash'), true);
+  const mine: Message = { role: 'assistant', content: '好', calls: [], native: { model: 'deepseek-flash', blocks: [{ type: 'thinking', thinking: '先看文件', signature: '' }] } };
+  assert.deepEqual(toOpenAI([mine], 'deepseek-flash'), [{ role: 'assistant', content: '好', reasoning_content: '先看文件' }]);
 });
 
 test('说明：中文用户只看中文，去掉代码记号；用别的语言提的照留', () => {
@@ -158,23 +161,42 @@ test('循环会停：同样的动作连着重复两次就停；最多 12 轮；�
   });
 });
 
-test('换备用：服务太忙先等等再问；还不行就换 DeepSeek，带着写好的文件接着做，不从头来', async () => {
+test('换备用：服务太忙先等等再问；还不行就换 M4，带着写好的文件接着做，不从头来', async () => {
   let busy = 2;
   await withWorld({ chat: (a) => (!a.planning && a.turn === 1 && busy-- > 0 ? { status: 529 } : coder({ calls: FILES }, { calls: [check] }, { text: '好了' })(a)) }, async (w) => {
     const { runId } = await w.make('做个计数器');
-    assert.deepEqual([w.run(runId).models.code, w.run(runId).usedDeepseek], [{ model: 'minimax-m3', fallback: null }, false]);
+    assert.deepEqual([w.run(runId).models.code, w.run(runId).usedDeepseek], [{ model: 'deepseek-flash', fallback: null }, true]);
   });
-  await withWorld({ chat: (a) => (!a.planning && a.turn === 1 && a.model === 'MiniMax-M3' ? { status: 529 } : coder({ calls: FILES }, { calls: [check] }, { text: '好了' })(a)) }, async (w) => {
+  await withWorld({ chat: (a) => (!a.planning && a.turn === 1 && a.model === 'deepseek-flash' ? { status: 529 } : coder({ calls: FILES }, { calls: [check] }, { text: '好了' })(a)) }, async (w) => {
     const { runId, view } = await w.make('做个计数器');
-    assert.deepEqual(w.run(runId).models.code, { model: 'deepseek-flash', fallback: { from: 'minimax-m3', reason: '服务太忙' } });
+    assert.deepEqual(w.run(runId).models.code, { model: 'minimax-m4', fallback: { from: 'deepseek-flash', reason: '服务太忙' } });
     assert.equal(w.steps(runId).filter((s) => s.startsWith('write')).length, 3, '没有重写');
     assert.equal(view.currentVersion, 1);
   });
   // 写到一半断了：那一步记成没做成，换人重写。
-  await withWorld({ chat: (a) => (!a.planning && a.turn === 0 && a.model === 'MiniMax-M3' ? { calls: FILES, cut: true } : coder({ calls: FILES }, { text: '好了' })(a)) }, async (w) => {
+  await withWorld({ chat: (a) => (!a.planning && a.turn === 0 && a.model === 'deepseek-flash' ? { calls: FILES, cut: true } : coder({ calls: FILES }, { text: '好了' })(a)) }, async (w) => {
     const { runId, view } = await w.make('做个计数器');
     assert.equal(view.currentVersion, 1);
     assert.ok(w.steps(runId).filter((s) => s.startsWith('write:failed')).length >= 1 && !w.steps(runId).some((s) => s.includes('active')));
+  });
+});
+
+test('极速：开着思考，每一轮的思考都原样带回；中途接手深度思考的活时不开思考，照样做完', async () => {
+  await withWorld({ chat: coder({ calls: FILES }, { calls: [check] }, { text: '好了' }) }, async (w) => {
+    const { runId, pid } = await w.say('做个计数器');
+    assert.equal(w.trial(pid, runId).currentVersion, 1);
+    assert.deepEqual(w.run(runId).models.code, { model: 'deepseek-flash', fallback: null });
+    const { body } = w.seen.at(-1)!;
+    assert.deepEqual([body.thinking, body.reasoning_effort], [{ type: 'enabled' }, 'low']);
+    const said = body.messages.filter((m: { role: string }) => m.role === 'assistant');
+    assert.deepEqual(said.map((m: { reasoning_content: string }) => m.reasoning_content), ['想一想', '想一想']);
+  });
+  await withWorld({ chat: (a) => (!a.planning && a.turn === 1 && a.model === 'MiniMax-M4' ? { status: 529 } : coder({ calls: FILES }, { calls: [check] }, { text: '好了' })(a)) }, async (w) => {
+    const { runId, pid } = await w.say('做个计数器', undefined, { mode: 'deep' });
+    assert.equal(w.trial(pid, runId).currentVersion, 1);
+    assert.equal(w.run(runId).models.code!.model, 'deepseek-flash');
+    const { body } = w.seen.at(-1)!;
+    assert.deepEqual([body.thinking, 'reasoning_effort' in body], [{ type: 'disabled' }, false]);
   });
 });
 

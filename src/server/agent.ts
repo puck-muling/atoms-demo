@@ -14,8 +14,8 @@ import { beginStep, endStep, lineChange, TOOLS, useTool, type Desk } from './too
 
 /** 检查没过，最多提醒几次。 */
 const NUDGES = 2;
-/** 一段最多做多久，到时间就看现在这份能不能用，免得反复重写。 */
-const TIME_MS: Record<ModeId, number> = { fast: 4 * 60_000, standard: 6 * 60_000, deep: 12 * 60_000 };
+/** 一段最多做多久，到时间就看现在这份能不能用，免得反复重写。极速留到 8 分钟，因为备用的 M4 慢，也要做得完。 */
+const TIME_MS: Record<ModeId, number> = { fast: 8 * 60_000, deep: 12 * 60_000 };
 const FILE_EVERY_MS = 80;
 
 /** 模型边写参数，页面边看到文件内容。每个工具调用从开始写参数起就是一个步骤。 */

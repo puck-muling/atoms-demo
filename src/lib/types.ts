@@ -1,9 +1,11 @@
 import type { Tree } from './files.ts';
 
-export const MODE_IDS = ['standard', 'deep', 'fast'] as const;
+export const MODE_IDS = ['fast', 'deep'] as const;
 export type ModeId = (typeof MODE_IDS)[number];
+/** minimax-m3 只出现在第五版以前的记录里，现在不再调用。 */
 export const MODEL_IDS = ['minimax-m3', 'minimax-m4', 'deepseek-flash'] as const;
 export type ModelId = (typeof MODEL_IDS)[number];
+export type LiveModelId = Exclude<ModelId, 'minimax-m3'>;
 
 /** 要做的东西。跟着版本一起保存，相当于长期记忆。 */
 export type Plan = {
@@ -104,8 +106,8 @@ export type RunView = {
   steps: Step[];
 };
 
-/** 今天还剩多少：能发几条消息，能做几次，极速模式还能不能用。 */
-export type Allowance = { messages: number; builds: number; fast: boolean };
+/** 今天还剩多少：能发几条消息，能做几次，极速模式还能不能用。null 表示不限。 */
+export type Allowance = { messages: number | null; builds: number | null; fast: boolean };
 
 export type AppData = Record<string, string>;
 /** 小工具存在服务器上的数据。revision 每改一次加一，用来发现别的标签页改过。 */

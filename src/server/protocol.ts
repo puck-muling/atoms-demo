@@ -2,7 +2,7 @@ import type { ModelId } from '../lib/types.ts';
 
 /** 对话的内部格式。两种接口的写法不同，进出都在这里换算，别处只认这一种。 */
 export type ToolCall = { id: string; name: string; /** 模型写的参数原文，由工具自己校验。 */ args: string };
-/** 深度思考的思考内容和签名要原样带回去，只对写出它的那个模型有用。 */
+/** 思考内容和签名要原样带回去，只对写出它的那个模型有用。DeepSeek 没有签名，留空。 */
 export type Native = { model: ModelId; blocks: Block[] };
 export type Block =
   | { type: 'thinking'; thinking: string; signature: string }
@@ -30,12 +30,16 @@ export function parseArgs(raw: string): Record<string, unknown> | null {
   }
 }
 
-export function toOpenAI(messages: Message[]): object[] {
+/** 对话里模型说过的每一轮，是不是都出自这个模型。 */
+export const allOwn = (messages: Message[], model: ModelId) => messages.every((m) => m.role !== 'assistant' || m.native?.model === model);
+
+export function toOpenAI(messages: Message[], model: ModelId): object[] {
   return messages.map((m) => {
     if (m.role === 'tool') return { role: 'tool', tool_call_id: m.id, content: m.content };
     if (m.role !== 'assistant') return m;
     return {
       role: 'assistant', content: m.content || null,
+      ...(m.native?.model === model && { reasoning_content: m.native.blocks.map((b) => (b.type === 'thinking' ? b.thinking : '')).join('') }),
       // 写坏的参数不能原样带回去，服务会拒收整段对话。
       ...(m.calls.length && {
         tool_calls: m.calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: parseArgs(c.args) ? c.args || '{}' : '{}' } })),

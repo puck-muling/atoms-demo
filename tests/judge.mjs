@@ -1,5 +1,5 @@
 // 用真模型考判断：24 句话，答案先写死在这里。只做规划这一步，不写代码。会花额度。
-// 用法：node --conditions=react-server tests/judge.mjs <fast|standard|deep> [只跑哪几句，如 1,8,11]
+// 用法：node --conditions=react-server tests/judge.mjs <fast|deep> [只跑哪几句，如 1,8,11]
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store, ownerOf } from '../src/server/store.ts';

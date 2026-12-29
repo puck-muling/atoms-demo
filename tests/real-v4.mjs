@@ -1,6 +1,6 @@
 // 真模型：从真实页面说一句话，等它做完，留下截图、步骤、源码和用量。会花额度，没有用户当次同意不要跑。
 // 用法 node tests/real-v4.mjs <网址> <输出目录> <任务.json>
-// 任务：[{ "name": "记账", "mode": "标准", "say": ["第一句", "接着改的第二句"] }]，不同任务同时跑，最多 3 个。
+// 任务：[{ "name": "记账", "mode": "极速", "say": ["第一句", "接着改的第二句"] }]，不同任务同时跑，最多 3 个。
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { edit, launch, see, settle, startFromHome } from './browser.mjs';
@@ -39,7 +39,7 @@ async function play({ name, mode, say, project, cookie }) {
       await see(page, '预览');
       await page.screenshot({ path: join(out, `${name}-${count + i + 1}.png`) });
       const row = {
-        name, say: line, mode: mode ?? '标准', project: id, cookie: sid, seconds: Math.round((Date.now() - began) / 1000),
+        name, say: line, mode: mode ?? '极速', project: id, cookie: sid, seconds: Math.round((Date.now() - began) / 1000),
         stage: run.stage, kind: run.kind, version: view.currentVersion, error: run.error, note: run.note || run.reply,
         models: run.models, tokens: run.usage.map((u) => `${u.step}:${u.input}/${u.output}`), title: view.title, features: run.plan?.features,
         steps: run.steps.map((s) => `${s.kind}:${s.state}:${s.target}${s.added || s.removed ? ` +${s.added}-${s.removed}` : ''}${s.note ? ` ${s.note}` : ''} ${s.ms}ms`),
