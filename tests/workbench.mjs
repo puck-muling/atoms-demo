@@ -16,6 +16,9 @@ export async function workbench(page, browser, base, shot) {
   await shot(page, '全屏');
   await page.click('.fullscreen');
   await page.waitForSelector('.work[data-expanded=false]');
+  // 刚退出全屏就点，偶尔会点空。等画面稳了再点，人也不会比这更快。
+  await page.waitForFunction(() => !document.fullscreenElement);
+  await new Promise((r) => setTimeout(r, 300));
   assert.equal(await frame.$eval('#n', e => e.textContent), '1');
   const open = async () => {
     await page.click('.tab[aria-controls=code]');
