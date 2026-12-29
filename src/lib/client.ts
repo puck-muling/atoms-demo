@@ -1,4 +1,5 @@
 import { readTree } from './files.ts';
+import { isStep } from './steps.ts';
 import {
   MODE_IDS,
   MODEL_IDS,
@@ -20,7 +21,8 @@ const isModeId = (v: unknown): v is ModeId => typeof v === 'string' && (MODE_IDS
 const isModelId = (v: unknown): v is ModelId => typeof v === 'string' && (MODEL_IDS as readonly string[]).includes(v);
 const isRunStage = (v: unknown): v is RunStage => typeof v === 'string' && (RUN_STAGES as readonly string[]).includes(v);
 const isStepId = (v: unknown): v is StepId => typeof v === 'string' && (STEP_IDS as readonly string[]).includes(v);
-const isKind = (v: unknown): v is Kind => v === 'answer' || v === 'ask' || v === 'build';
+const isKind = (v: unknown): v is Kind => v === 'answer' || v === 'ask' || v === 'build' || v === 'image';
+
 
 function isModelUse(v: unknown): v is ModelUse {
   if (!isRecord(v) || !isModelId(v.model)) return false;
@@ -39,7 +41,8 @@ function isRunView(v: unknown): v is RunView {
     && Array.isArray(v.suggestions)
     && typeof v.baseVersion === 'number'
     && (v.retryOf === null || typeof v.retryOf === 'string')
-    && typeof v.retriesLeft === 'number';
+    && typeof v.retriesLeft === 'number'
+    && Array.isArray(v.steps) && v.steps.every(isStep);
 }
 
 /** 解析并校验服务端推送的单行 NDJSON 事件，跳过空行，拒绝格式异常的数据。 */
@@ -53,6 +56,14 @@ export function parseStreamEvent(row: string): StreamEvent | null {
     case 'delta':
       if (typeof parsed.text !== 'string') throw new Error('流式文本事件缺少正文');
       return { t: 'delta', text: parsed.text };
+    case 'step':
+      if (!isStep(parsed.step)) throw new Error('步骤事件格式不对');
+      return { t: 'step', step: parsed.step };
+    case 'file':
+      if (typeof parsed.step !== 'number' || typeof parsed.path !== 'string' || typeof parsed.at !== 'number' || typeof parsed.text !== 'string') {
+        throw new Error('文件事件格式不对');
+      }
+      return { t: 'file', step: parsed.step, path: parsed.path, at: parsed.at, text: parsed.text };
     case 'candidate': {
       const c = parsed.candidate;
       const files = isRecord(c) ? readTree(c.files) : null;

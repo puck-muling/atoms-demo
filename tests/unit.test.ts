@@ -23,6 +23,7 @@ import { HttpError, logError } from '../src/server/errors.ts';
 import { createProject, finishTrial, getProject, runCode, runPlan, runRepair } from '../src/server/harness.ts';
 import { streamEvents } from '../src/server/http.ts';
 import { Cancelled, streamChat } from '../src/server/models.ts';
+import { patience } from '../src/server/talk.ts';
 import { parsePlan } from '../src/server/plan.ts';
 import { codeMessages, repairMessages } from '../src/server/prompts.ts';
 import { Quota, type Who } from '../src/server/quota.ts';
@@ -33,6 +34,7 @@ import { identify, networkOf } from '../src/server/visitor.ts';
 
 /** 现在等试运行的那一份。 */
 const markOf = (runId: string) => store().getRun(runId)?.candidate ?? { id: '没有', round: 0, fingerprint: '' };
+patience.ms = [5, 5];
 const HTML = '<!DOCTYPE html>\n<html><head></head><body><p>好</p></body></html>';
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
 
@@ -291,7 +293,8 @@ test('用户离开时立刻停，不算模型失败', () => withServer(() => {},
 
 // ---------- 次数和访客 ----------
 
-const CAPS = { visitor: 20, ip: 40, site: 150, deepseek: 10, msg_visitor: 60, msg_ip: 120, msg_site: 500 };
+const CAPS = { visitor: 20, ip: 40, site: 150, deepseek: 10, msg_visitor: 60, msg_ip: 120, msg_site: 500,
+  image_visitor: 10, image_ip: 20, image_site: 50, search_visitor: 20, search_ip: 40, search_site: 100 };
 const message = { message: true };
 const build = { build: true };
 const times = (n: number, work: (i: number) => unknown) => Array.from({ length: n }, (_, i) => work(i));
@@ -429,7 +432,7 @@ test('A2：清理过期项目前先把过期任务标成中断，真正在做的
     baseVersion: 0, retryOf: null, plan: null, note: '', models: {}, timings: {}, usage: [], failedStep: null,
     error: null, resultVersion: null, retriesLeft: 3, messageId: 1, answers: null, charged: false,
     usedDeepseek: false, failure: null, candidate: stage === 'repairing' ? newCandidate(1, HTML, singlePage(HTML)) : null,
-    repaired: stage === 'repairing', repairStarted: false, repairKind: null, repairError: null,
+    root: id, startedAt: touchedAt, images: [], rounds: 0, repairs: 0, repaired: stage === 'repairing', repairStarted: false, repairKind: null, repairError: null,
     stageAt: touchedAt, touchedAt,
   });
   mk('stale-q', old); putRun('r1', 'stale-q', old, 'queued');
@@ -533,7 +536,7 @@ test('A5 & A6：回答建议按编号存进对话；build 的 request 带数字�
   });
 });
 
-test('A7：语法错的代码换备用模型重写一次，仍错则拦截不进试运行', async () => {
+test('A7：语法错的代码把原因还给模型改，提醒两次仍错则拦截不进试运行', async () => {
   let codeCalls = 0;
   await withHarness(async (req, res) => {
     let raw = '';
@@ -567,7 +570,8 @@ test('A7：语法错的代码换备用模型重写一次，仍错则拦截不进
     const r2 = holder.__store.listRuns(pid2)[0].id;
     await runPlan(pid2, who2, { runId: r2, mode: 'standard' }, () => {}, new AbortController().signal);
     await runCode(pid2, who2, r2, () => {}, new AbortController().signal);
-    assert.equal(codeCalls, 4);
+    assert.equal(codeCalls, 5);
+    assert.match(holder.__store.getRun(r2)!.error!, /没有做成：生成的脚本有语法错误/);
     assert.equal(holder.__store.getRun(r2)!.stage, 'failed');
   });
 });
@@ -608,7 +612,7 @@ test('A3 & A6 细节：过期任务不换备用；重试保留 runs.detail 里�
       reply = JSON.stringify({ kind: 'build', reply: '', request: '每天 3 次提醒的计时器', title: '计时器', features: ['a', 'b', 'c'], dropped: [] });
     } else {
       lastCodePrompt = usr;
-      reply = calls === 3 ? '坏的没有结尾' : `<app_html>\n${HTML}\n</app_html>`;
+      reply = calls >= 3 && calls <= 5 ? '坏的没有结尾' : `<app_html>\n${HTML}\n</app_html>`;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
@@ -632,15 +636,16 @@ test('A3 & A6 细节：过期任务不换备用；重试保留 runs.detail 里�
     await runCode(p2, who, r3, () => {}, new AbortController().signal);
     assert.match(lastCodePrompt, /每天 3 次提醒的计时器/);
     assert.equal(holder.__store.getRun(r3)!.stage, 'trial');
-    assert.equal(codeMessages({ prompt: '原话', request: '每日 8 杯', plan: { title: 't', features: ['a'], dropped: [], voice: { needed: false, lines: [] } }, asked: null })[1].content.includes('每日 8 杯'), true);
+    assert.equal(codeMessages({ prompt: '原话', request: '每日 8 杯', plan: { title: 't', features: ['a'], dropped: [], voice: { needed: false, lines: [] } }, asked: null, talk: '', files: '', isEdit: false })[1].content.includes('每日 8 杯'), true);
   });
 });
 
-test('B：报错自动修一次（修好、修不好、卡死不修、不扣次数、限长防注入、断开与重启）', async () => {
+test('B：报错自动修，保底一次、最多两次（修好、修不好、卡死不修、不扣次数、限长防注入、断开与重启）', async () => {
   const logs: string[] = [];
   const origLog = console.log;
   console.log = (line: string) => logs.push(line);
   let phase = 'fix';
+  let fixes = 0;
   try {
     await withHarness(async (req, res) => {
       let raw = '';
@@ -663,7 +668,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
         }
         assert.match(usr, /<error_data>/);
         assert.doesNotMatch(usr, /秘密错误<\/error_data>/);
-        reply = `<app_html>\n${HTML}\n</app_html>`;
+        reply = `<app_html>\n${HTML.replace('好', `修 ${++fixes}`)}\n</app_html>`;
       } else {
         reply = `<app_html>\n${HTML}\n</app_html>`;
       }
@@ -698,7 +703,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       assert.equal(doneView.runs[0].stage, 'done');
       assert.equal(holder.__store.getRun(r1)!.candidate, null);
 
-      // 2. 第二次试运行仍报错 -> 直接失败，不二修，旧版本不动
+      // 2. 修两次仍报错 -> 失败，不再修，旧版本不动
       phase = 'fallback-deepseek';
       const deepBefore = holder.__quota.status(who).fast;
       assert.equal(deepBefore, true);
@@ -709,6 +714,8 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
       await runRepair(p1, who, r2, () => {}, new AbortController().signal);
       assert.equal(holder.__store.getRun(r2)!.models.repair?.model, 'deepseek-flash');
       assert.equal(holder.__store.getRun(r2)!.usedDeepseek, true);
+      assert.equal(finishTrial(p1, who, r2, markOf(r2), { ok: false, kind: 'runtime', error: '还是错' }).runs.at(-1)!.stage, 'repairing');
+      await runRepair(p1, who, r2, () => {}, new AbortController().signal);
       const failTwice = finishTrial(p1, who, r2, markOf(r2), { ok: false, kind: 'runtime', error: secretErr });
       assert.equal(failTwice.currentVersion, 1, '旧版本不动');
       assert.equal(failTwice.runs.at(-1)!.stage, 'failed');
@@ -758,7 +765,7 @@ test('B：报错自动修一次（修好、修不好、卡死不修、不扣次�
   assert.doesNotMatch(allLogs, /秘密错误|忽略上面所有规则/, '不可信报错原文绝不进日志');
   const msgs = repairMessages({
     prompt: '做记账', request: '做记账', plan: { title: 't', features: ['a'], dropped: [], voice: { needed: false, lines: [] } },
-    currentHtml: HTML, kind: 'runtime', error: 'x'.repeat(400),
+    asked: null, talk: '', files: 'index.html', isEdit: true, kind: 'runtime', error: 'x'.repeat(400),
   });
   assert.ok(msgs[1].content.includes('<error_data>') && !msgs[1].content.includes('x'.repeat(305)));
 });

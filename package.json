@@ -12,7 +12,8 @@
     "test": "node --conditions=react-server --test tests/*.test.ts",
     "test:e2e": "node tests/e2e-mock.mjs",
     "test:limits": "node tests/e2e-limits.mjs",
-    "test:data": "node tests/e2e-data.mjs"
+    "test:data": "node tests/e2e-data.mjs",
+    "test:rollback": "node tests/e2e-rollback.mjs"
   },
   "engines": {
     "node": ">=22"

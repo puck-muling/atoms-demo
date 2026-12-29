@@ -127,7 +127,7 @@ await check('特别大的请求：30 MB 边收边断，内存不跟着涨', asyn
   assert.equal(await padded(`/api/projects/${id}/data`, 'PUT', 1025 * KB), 413);
 });
 
-await check('试运行：自动修一次、修不好不再二修、重复上报不改、日志不记报错原文', async () => {
+await check('试运行：自动修两次、修不好不再修、重复上报不改、日志不记报错原文', async () => {
   const start = async (scene) => {
     const opened = await a.open(scene);
     const path = `/api/projects/${opened.body.id}`;
@@ -166,6 +166,8 @@ await check('试运行：自动修一次、修不好不再二修、重复上报�
     assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: '旧的' }, mark), [200, 'trial', 0]);
   }
   assert.equal((await a.call(`${poor.path}/repair`, { runId: poor.runId })).status, 409);
+  assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'repairing', 0]);
+  assert.equal((await poor.fix()).last.stage, 'trial');
   assert.deepEqual(await poor.end({ ok: false, kind: 'runtime', error: marker }), [200, 'failed', 0]);
   assert.deepEqual(await poor.end({ ok: true }), [200, 'failed', 0]);
 
@@ -216,6 +218,70 @@ await check('自动修复：修好不扣消息和制作次数，修的时候重�
   await go(pid2, 'repair', { runId: retryRunId });
   assert.equal((await v.trial(pid2, retryRunId, mark, { ok: true })).body.currentVersion, 1);
   assert.deepEqual(await v.me(), beforeRestart);
+});
+
+await check('第四版：多文件、图片、步骤都存得住；重启后一样；别人拿到编号也看不到图', async () => {
+  const v = new Visitor('10.0.11.1');
+  const other = new Visitor('10.0.11.2');
+  const made = await v.make('图文');
+  const path = `/api/projects/${made.id}`;
+  const before = await v.project(made.id);
+  assert.deepEqual([Object.keys(before.files.text), Object.keys(before.files.images)],
+    [['index.html', 'scripts/app.js', 'scripts/store.js', 'styles/main.css'], ['assets/sunrise.jpg']]);
+  assert.deepEqual(before.runs[0].steps.map((s) => `${s.kind}:${s.state}`),
+    ['plan:done', 'image:done', 'write:done', 'write:done', 'write:done', 'write:done', 'check:done', 'trial:done']);
+  const image = before.files.images['assets/sunrise.jpg'];
+  const get = (who, p) => fetch(app.base + p, { headers: { cookie: who.cookie, 'x-real-ip': who.ip } });
+  await restart('kill');
+  assert.deepEqual((await v.project(made.id)), before);
+  const mine = await get(v, `${path}/images/${image}`);
+  assert.deepEqual([mine.status, mine.headers.get('content-type'), mine.headers.get('x-content-type-options')], [200, 'image/jpeg', 'nosniff']);
+  await other.me();
+  for (const p of [`${path}/images/${image}`, `${path}/images/${uuid()}`, `${path}/images/..%2F..%2Fapp.db`]) assert.equal((await get(other, p)).status, 404, p);
+  const { token } = (await v.call(`${path}/versions`, { action: 'share', base: 1 })).body;
+  const shared = (t, i = image) => fetch(`${app.base}/api/share/image`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t, image: i }) });
+  const open = await shared(token);
+  assert.deepEqual([open.status, open.headers.get('cache-control')], [200, 'no-store']);
+  assert.equal((await shared(uuid())).status, 404);
+  assert.equal((await shared(token, uuid())).status, 404);
+  await v.call(`${path}/versions`, { action: 'revoke', token });
+  assert.equal((await shared(token)).status, 404, '撤销后图片也打不开');
+  // 接着改：只改了一段，图片和别的文件都还在。
+  assert.equal((await v.say(made.id, '图文')).last.stage, 'done');
+  const next = await v.project(made.id);
+  assert.match(next.files.text['styles/main.css'], /font-size: 20px/);
+  assert.deepEqual([next.currentVersion, next.files.images, next.files.text['scripts/app.js']], [2, before.files.images, before.files.text['scripts/app.js']]);
+});
+
+await check('第四版：生图中途断开、服务重启，都不重复提交，也不重复扣次数', async () => {
+  const v = new Visitor('10.0.12.1');
+  const images = () => mock.calls.filter((c) => c.url === '/v1/images/generations').length;
+  const start = async () => {
+    const pid = (await v.open('画图慢')).body.id;
+    const runId = (await v.project(pid)).runs[0].id;
+    await v.call(`/api/projects/${pid}/plan`, { runId, mode: 'standard' });
+    const leave = new AbortController();
+    const job = fetch(`${app.base}/api/projects/${pid}/code`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', cookie: v.cookie, 'x-real-ip': v.ip }, body: JSON.stringify({ runId }) }).then((r) => r.text()).catch(() => {});
+    await new Promise((r) => setTimeout(r, 700));
+    return { pid, runId, leave, job };
+  };
+  // 页面断开：图照样画完，重试直接用。
+  const before = images();
+  const one = await start();
+  one.leave.abort();
+  await one.job;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await v.project(one.pid)).runs[0].stage, 'interrupted');
+  const again = await v.finish(one.pid, { retryOf: one.runId });
+  assert.deepEqual([again.last.stage, images() - before], ['done', 1]);
+  // 服务重启：结果不明，重试说清楚，不再提交。
+  const two = await start();
+  await restart('kill');
+  await two.job;
+  const lost = await v.finish(two.pid, { retryOf: two.runId });
+  assert.equal(lost.last.stage, 'failed');
+  assert.match(lost.last.error, /结果不明/);
+  assert.equal(images() - before, 2);
 });
 
 await check('没做成的候选代码不留', async () => {

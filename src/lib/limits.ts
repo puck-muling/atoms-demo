@@ -2,19 +2,25 @@
 export const MAX_PROMPT = 500;
 /** 回答最多多少字。 */
 export const MAX_REPLY = 300;
-/** 规划时带上最近几条对话，含助手的回答。 */
-export const HISTORY = 6;
 /** 一个任务失败后最多免费重试几次，再多就要重新提一次要求。 */
 export const MAX_RETRIES = 3;
 /** 当前代码超过这个长度就不再继续加功能。 */
-export const MAX_EDITABLE_HTML = 60_000;
+export const MAX_EDITABLE_HTML = 100_000;
 /** 模型写出的网页超过这个长度，不保存。 */
 export const MAX_HTML = 120_000;
 
 /** 一个项目最多几个文件、一个文件最多多少字、所有代码合起来最多多少字。 */
 export const MAX_FILES = 40;
-export const MAX_FILE_CHARS = 60_000;
+export const MAX_FILE_CHARS = 100_000;
 export const MAX_SOURCE = 110_000;
+/** 一次任务最多几轮工具调用、几张图、几次搜索；自动修至少几次、最多几次。 */
+export const MAX_ROUNDS = 12;
+export const MAX_RUN_IMAGES = 3;
+export const MAX_RUN_SEARCHES = 3;
+export const MAX_REPAIRS = 2;
+/** 对话超过这么多字才整理成摘要。模型能装约 100 万 token，这里留足余量。 */
+export const MAX_CONVERSATION = 600_000;
+
 /** 一张图片最多多少字节、多少像素。下载的单个文件连图片最多多少字节。 */
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_IMAGE_PIXELS = 20_000_000;

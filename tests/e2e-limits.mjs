@@ -31,7 +31,7 @@ await check('隔离：拿到别人的项目编号，读、改、写代码、交�
     const path = `/api/projects/${mine.id}`;
     const tries = await Promise.all([
       other.call(path), other.call(`${path}/plan`, { runId: uuid(), prompt: '改掉' }), other.call(`${path}/plan`, { runId: uuid(), retryOf: runId }),
-      other.call(`${path}/code`, { runId }), other.call(`${path}/trial`, { runId, ok: true }),
+      other.call(`${path}/code`, { runId }), other.trial(mine.id, runId, mine.candidate),
       other.call(`${path}/data`), other.save(mine.id, { n: '9' }, 0), other.call(path, null, {}, 'DELETE'),
     ]);
     assert.deepEqual(tries.map((t) => t.status), Array(8).fill(404));
@@ -69,7 +69,7 @@ await check('反问：同一条反问同时答三遍、反复提交写代码，�
   const codes = await Promise.all([1, 2, 3].map(() => v.call(`/api/projects/${id}/code`, { runId })));
   assert.deepEqual(codes.map((r) => r.status).sort(), [200, 409, 409]);
   assert.equal(coded('只做一次'), 1);
-  await v.call(`/api/projects/${id}/trial`, { runId, ok: true });
+  await v.trial(id, runId, codes.find((r) => r.status === 200).candidate);
   assert.deepEqual(await v.me(), { ...before, messages: before.messages - 1, builds: before.builds - 1 });
 });
 

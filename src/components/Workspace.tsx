@@ -7,6 +7,7 @@ import { singlePage } from '@/lib/files';
 import { get, post, RequestError, stream } from '@/lib/client';
 import { download } from '@/lib/download';
 import { KEEP_DAYS } from '@/lib/limits';
+import { ownShelf } from '@/lib/pictures';
 import { DEFAULT_MODE } from '@/lib/modes';
 import type { CandidateView, ModeId, ProjectView, RunView, StepId, StreamEvent } from '@/lib/types';
 import { VersionDialog, type Panel } from './VersionDialog';
@@ -37,6 +38,7 @@ const POLL_MS = 2000;
 
 export function Workspace({ id }: { id: string }) {
   const api = `/api/projects/${id}`;
+  const [shelf] = useState(() => ownShelf(api));
   const [project, setProject] = useState<ProjectView | null>(null);
   const [missing, setMissing] = useState<{ title: string; detail: string } | null>(null);
   const [writing, setWriting] = useState<Writing | null>(null);
@@ -106,6 +108,14 @@ export function Workspace({ id }: { id: string }) {
         buffer.thinking = false;
         buffer.text += event.text;
         paint();
+      } else if (event.t === 'step') {
+        const { step } = event;
+        setProject((p) => p && {
+          ...p,
+          runs: p.runs.map((r) => (r.id !== start.runId ? r : {
+            ...r, steps: r.steps.some((s) => s.id === step.id) ? r.steps.map((s) => (s.id === step.id ? step : s)) : [...r.steps, step],
+          })),
+        });
       } else if (event.t === 'candidate') {
         made = event.candidate;
       }
@@ -117,16 +127,17 @@ export function Workspace({ id }: { id: string }) {
       if (!picked.current) choose(null);
       // 试运行结果带上成品的编号、轮次和指纹，晚到的旧结果服务器不认。
       const report = async ({ id: mark, round, fingerprint, html }: CandidateView) => {
-        const result = await test(html);
+        const result = await test(await shelf.fill(html));
         return post<ProjectView>(`${api}/trial`, { runId: start.runId, candidate: { id: mark, round, fingerprint }, ...result });
       };
       const coded = await stream(`${api}/code`, { runId: start.runId }, on);
+      if (coded?.stage === 'done') setProject(await get<ProjectView>(api));
       if (coded?.stage !== 'trial' || !made) return;
       buffer = { step: 'trial', startedAt: Date.now(), thinking: false, text: buffer?.text ?? '' };
       paint();
       let next = await report(made);
       let currentRun = next.runs.find((r) => r.id === start.runId);
-      if (currentRun?.stage === 'repairing') {
+      while (currentRun?.stage === 'repairing') {
         settleTrial(null);
         putRun(currentRun);
         made = null;
@@ -139,7 +150,7 @@ export function Workspace({ id }: { id: string }) {
         currentRun = next.runs.find((r) => r.id === start.runId);
       }
       const accepted = currentRun?.stage === 'done';
-      settleTrial(accepted ? made.html : null);
+      settleTrial(accepted ? await shelf.fill(made.html) : null);
       setProject(next);
       if (accepted) setChatOpen(false);
     } catch (error) {
@@ -161,7 +172,7 @@ export function Workspace({ id }: { id: string }) {
       running$.current = false;
       refresh();
     }
-  }, [api, putRun, refresh, settleTrial, test]);
+  }, [api, putRun, refresh, settleTrial, shelf, test]);
 
   // ---------- 打开页面 ----------
 
@@ -178,7 +189,9 @@ export function Workspace({ id }: { id: string }) {
         if (latest) setMode(latest.mode);
         if (next.html && next.currentVersion !== shown) {
           shown = next.currentVersion;
-          show(next.html, next.saved);
+          const full = await shelf.fill(next.html);
+          if (gone || running$.current) return;
+          show(full, next.saved);
         }
         if (latest?.stage === 'queued') void execute({ runId: latest.id, mode: latest.mode });
         // 别的窗口正在做，或刚刷新、服务端还没收到断开：隔一会儿再看。
@@ -191,7 +204,7 @@ export function Workspace({ id }: { id: string }) {
     };
     void load();
     return () => { gone = true; clearTimeout(timer); };
-  }, [api, execute, show]);
+  }, [api, execute, shelf, show]);
 
 
   // ---------- 显示 ----------
@@ -294,7 +307,7 @@ export function Workspace({ id }: { id: string }) {
     // 等聊天显示出来再放光标，手机上它原本是藏着的。
     requestAnimationFrame(() => input.current?.focus());
   };
-  const save = () => { if (project?.html) download(project.title, project.html); };
+  const save = async () => { if (project?.html) download(project.title, await shelf.fill(project.html)); };
 
   return (
     <div className="work" data-chat={chatOpen} data-expanded={expanded}>
@@ -419,9 +432,9 @@ export function Workspace({ id }: { id: string }) {
       </section>
       {receipt && <div className="receipt" role="status">{receipt}</div>}
       {panel && project?.html && <VersionDialog panel={panel} url={api + '/versions'} base={project.currentVersion}
-        html={project.html} readData={preview.readData} test={test} settle={settleTrial} onClose={() => setPanel(null)}
+        html={project.html} shelf={shelf} readData={preview.readData} test={test} settle={settleTrial} onClose={() => setPanel(null)}
         onSaved={(number, html, title) => {
-          settleTrial(html);
+          void shelf.fill(html).then(settleTrial);
           setProject({ ...project, html, files: singlePage(html), title, currentVersion: number });
           setPanel(null);
           setReceipt('已保存为版本 ' + number);

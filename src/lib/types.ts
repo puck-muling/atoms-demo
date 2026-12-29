@@ -17,7 +17,12 @@ export type Plan = {
 export type Verdict =
   | { kind: 'answer'; reply: string; suggestions: string[] }
   | { kind: 'ask'; reply: string; suggestions: string[] }
-  | { kind: 'build'; reply: string; request: string; plan: Plan };
+  | { kind: 'build'; reply: string; request: string; plan: Plan }
+  /** 只要图片，不做网页。 */
+  | { kind: 'image'; reply: string; request: string; plan: Plan; images: Picture[] };
+export type Picture = { prompt: string; path: string; ratio: Ratio };
+export const RATIOS = ['16:9', '4:3', '1:1', '3:4', '9:16'] as const;
+export type Ratio = (typeof RATIOS)[number];
 export type Kind = Verdict['kind'];
 
 /** replied：回答完或问完了，没有写代码。后续接入配音和自动修复时，在 planned 之后加 voicing，在 trial 之后加 repairing。 */
@@ -46,6 +51,30 @@ export type ModelUse = {
 
 export type Usage = { model: ModelId; step: StepId; input: number; output: number };
 
+/** 一次任务里真的做过的每一个动作。刷新、断线后从数据库恢复。 */
+export const STEP_KINDS = ['plan', 'list', 'read', 'write', 'edit', 'image', 'search', 'check', 'trial', 'summary', 'other'] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+export const STEP_STATES = ['active', 'done', 'failed'] as const;
+export type StepState = (typeof STEP_STATES)[number];
+export type Source = { title: string; url: string; date: string };
+export type Step = {
+  id: number;
+  kind: StepKind;
+  state: StepState;
+  /** 文件路径或搜索词。 */
+  target: string;
+  /** 给用户看的补充说明，失败时写原因。 */
+  note: string;
+  added: number;
+  removed: number;
+  /** 新建的文件为 true，改过的为 false。 */
+  created: boolean;
+  image: string | null;
+  sources: Source[];
+  started: number;
+  ms: number | null;
+};
+
 export type RunView = {
   id: string;
   prompt: string;
@@ -72,6 +101,7 @@ export type RunView = {
   resultVersion: number | null;
   /** 还能免费重试几次。 */
   retriesLeft: number;
+  steps: Step[];
 };
 
 /** 今天还剩多少：能发几条消息，能做几次，极速模式还能不能用。 */
@@ -99,6 +129,9 @@ export type StreamEvent =
   | { t: 'model'; step: StepId; use: ModelUse }
   | { t: 'thinking' }
   | { t: 'delta'; text: string }
+  | { t: 'step'; step: Step }
+  /** 正在写的文件，一段一段来。at 是这一段从第几个字开始，0 表示从头写。 */
+  | { t: 'file'; step: number; path: string; at: number; text: string }
   | { t: 'candidate'; candidate: CandidateView };
 
 /** 交给页面试运行的一份成品。 */

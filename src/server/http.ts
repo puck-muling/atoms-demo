@@ -75,6 +75,14 @@ export async function handle(req: Request, work: (who: Who) => Promise<Response>
   return res;
 }
 
+/** 图片原样给出去，不让浏览器猜成别的类型来执行。 */
+export const imageResponse = ({ bytes, mime }: { bytes: Buffer; mime: string }, cache: string) => new Response(new Uint8Array(bytes), {
+  headers: {
+    'content-type': mime, 'content-length': String(bytes.length), 'cache-control': cache,
+    'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox",
+  },
+});
+
 /** 一行一个 JSON 事件。开始前就失败的，照常返回错误状态码。 */
 export async function streamEvents(
   req: Request,

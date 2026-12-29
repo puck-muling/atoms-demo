@@ -1,27 +1,31 @@
 import 'server-only';
 import { dataBytes, readAppData } from '../lib/app-data.ts';
-import { splitReply } from '../lib/app-html.ts';
-import { singlePage, sourceSize, type Tree } from '../lib/files.ts';
+import { copyTree, emptyTree, ENTRY, sourceSize, type Tree } from '../lib/files.ts';
 import {
-  HISTORY, KEEP_DAYS, MAX_APP_DATA, MAX_EDITABLE_HTML, MAX_PROJECTS, MAX_PROMPT, MAX_RETRIES, MAX_SITE_PROJECTS,
+  KEEP_DAYS, MAX_APP_DATA, MAX_EDITABLE_HTML, MAX_PROJECTS, MAX_PROMPT, MAX_REPAIRS, MAX_RETRIES, MAX_ROUNDS, MAX_RUN_SEARCHES, MAX_SITE_PROJECTS,
 } from '../lib/limits.ts';
-import { FALLBACK, MODEL_LABEL, modeOf } from '../lib/modes.ts';
+import { modeOf } from '../lib/modes.ts';
 import type {
-  CandidateMark, ModeId, ModelId, ModelUse, ProjectSummary, ProjectView, RunView, SavedData, StepId, StreamEvent, TrialFailure, TrialResult, Usage, Verdict,
+  CandidateMark, ModeId, ProjectSummary, ProjectView, RunView, SavedData, StepId, TrialFailure, TrialResult, Verdict,
 } from '../lib/types.ts';
-import { checkScriptSyntax, checkTree } from './check.ts';
+import { conversation, work } from './agent.ts';
+import { checkTree } from './check.ts';
 import { HttpError, logError } from './errors.ts';
-import { Cancelled, ModelError, streamChat, type ChatResult } from './models.ts';
-import { parsePlan, PlanError } from './plan.ts';
-import { codeMessages, planMessages, repairMessages, type Asked, type Message } from './prompts.ts';
-import { dailyCaps, parallelCaps, quota, type Scope, type Who } from './quota.ts';
+import { readImage, removeImage, sweepImages } from './images.ts';
+import { Cancelled } from './models.ts';
+import { painted } from './picture.ts';
+import { parsePlan } from './plan.ts';
+import { codeMessages, planMessages, repairMessages, type Asked } from './prompts.ts';
+import { parallelCaps, quota, type Who } from './quota.ts';
+import { refusalText } from './refusal.ts';
 import { BUSY, INTERRUPTED, isStale } from './runs.ts';
-import { newCandidate, ownerOf, store, type Project, type Run } from './store.ts';
-
-type Emit = (event: StreamEvent) => void;
+import { newCandidate, ownerOf, store, type Project, type Run, type Version } from './store.ts';
+import { CodeError, isKnown, NoBackup, Talker, type Emit } from './talk.ts';
+import { beginStep, listing, picture, SEARCH, useTool, type Desk } from './tools.ts';
 
 const DAY = 86_400_000;
-export class CodeError extends Error {}
+/** 开始后这么久以内才修第二次，不让用户一直等。 */
+const REPAIR_AGAIN_MS = 5 * 60_000;
 
 // ---------- 读 ----------
 
@@ -44,9 +48,10 @@ function settled(id: string): RunView {
 const view = (run: Run): RunView => {
   const {
     projectId: _p, owner: _o, messageId: _m, answers: _a, charged: _ch, usedDeepseek: _d, failure: _f,
-    candidate: _c, repairStarted: _rs, repairKind: _rk, repairError: _re, stageAt: _s, touchedAt: _t, ...rest
+    candidate: _c, repairStarted: _rs, repairKind: _rk, repairError: _re, stageAt: _s, touchedAt: _t,
+    root: _ro, startedAt: _sa, images: _i, rounds: _r, repairs: _rp, ...rest
   } = run;
-  return rest;
+  return { ...rest, steps: store().stepsOf(run.id) };
 };
 
 /** 不是本人的项目，和不存在一样回答，不透露它存在。 */
@@ -92,7 +97,27 @@ export const listProjects = (who: Who): ProjectSummary[] => store().listProjects
 export function deleteProject(id: string, who: Who): void {
   projectOf(id, who);
   if (liveRuns(id).some((r) => BUSY.includes(r.stage))) throw new HttpError(409, '这个项目正在做，做完再删。');
+  const images = store().imagesOf(id);
   store().deleteProject(id);
+  images.forEach((i) => removeImage(i.id));
+}
+
+/** 只有作者能看自己项目里的图片。 */
+export function projectImage(id: string, who: Who, image: string): { bytes: Buffer; mime: string } {
+  projectOf(id, who);
+  const row = store().getImage(image);
+  const bytes = row?.projectId === id ? readImage(image, row.mime) : null;
+  if (!row || !bytes) throw new HttpError(404, '找不到这张图片。');
+  return { bytes, mime: row.mime };
+}
+
+/** 拿着有效分享链接的人，只能看那个版本里用到的图片。撤销后就取不到了。 */
+export function sharedImage(token: string, image: string): { bytes: Buffer; mime: string } {
+  const shared = store().sharedVersion(token);
+  const row = shared && Object.values(shared.files.images).includes(image) ? store().getImage(image) : null;
+  const bytes = row && readImage(image, row.mime);
+  if (!row || !bytes) throw new HttpError(404, '链接已撤销或不存在。');
+  return { bytes, mime: row.mime };
 }
 
 // ---------- 新建 ----------
@@ -111,23 +136,9 @@ function newRun(input: Fresh): Run {
     stage: 'queued', kind: null, reply: '', suggestions: [], retryOf: null, request: '', plan: null, note: '', models: {}, timings: {}, usage: [],
     failedStep: null, error: null, resultVersion: null, retriesLeft: MAX_RETRIES,
     answers: null, charged: false, usedDeepseek: modeOf(input.mode).model === 'deepseek-flash', failure: null,
-    candidate: null, repaired: false, repairStarted: false, repairKind: null, repairError: null, stageAt: now, touchedAt: now, ...input,
+    candidate: null, root: input.id, startedAt: now, images: [], rounds: 0, repairs: 0, repaired: false, repairStarted: false, repairKind: null, repairError: null, stageAt: now, touchedAt: now, ...input,
   };
 }
-
-const TOMORROW = '明天 0 点（北京时间）恢复';
-const refusalText = (what: Scope): string => {
-  const caps = dailyCaps();
-  return {
-    msg_visitor: `你今天的 ${caps.msg_visitor} 条消息用完了，${TOMORROW}。`,
-    msg_ip: `你所在的网络今天已经发了 ${caps.msg_ip} 条消息，${TOMORROW}。`,
-    msg_site: `今天全站的消息次数用完了，${TOMORROW}。`,
-    visitor: `你今天的 ${caps.visitor} 次制作用完了，${TOMORROW}。还能接着聊天和提问。`,
-    ip: `你所在的网络今天已经做了 ${caps.ip} 次，${TOMORROW}。还能接着聊天和提问。`,
-    site: `今天全站的制作次数用完了，${TOMORROW}。还能接着聊天和提问。`,
-    deepseek: '极速今天的次数用完了，换成标准或深度思考再试。',
-  }[what];
-};
 
 /** 每条消息都从这里进：先看有没有空位，再扣消息次数。被拦下的不扣，所以不用退。要放在 tx 里。 */
 function admit(who: Who, cost: { message: boolean; deepseek: boolean }): void {
@@ -144,7 +155,7 @@ function admit(who: Who, cost: { message: boolean; deepseek: boolean }): void {
 /** 存得下才能新建。先清过期的，再清只聊过天的；做出过小工具的不会替用户删。 */
 function makeRoom(owner: string): void {
   const now = Date.now();
-  store().dropUnopened(now - KEEP_DAYS * DAY);
+  if (store().dropUnopened(now - KEEP_DAYS * DAY)) sweepImages((id) => !!store().getImage(id));
   if (store().countProjects(owner) >= MAX_PROJECTS && !store().dropEmptiest(now, owner)) {
     throw new HttpError(409, `每人最多存 ${MAX_PROJECTS} 个项目，先在首页删掉一个不用的。`);
   }
@@ -189,10 +200,10 @@ const openRun = (projectId: string, input: StartInput, who: Who): Run => store()
     if (old.retriesLeft <= 0) throw new HttpError(429, '这次不能再重试了，换个说法重新提一次要求。');
     run = newRun({
       ...basics, prompt: old.prompt, messageId: old.messageId, answers: old.answers, charged: old.charged,
-      retryOf: old.id, retriesLeft: old.retriesLeft - 1,
+      retryOf: old.id, root: old.root, retriesLeft: old.retriesLeft - 1,
       // 规划已经做好、版本也没变过，就不再花钱重做一遍。
       ...(old.plan && old.baseVersion === project.currentVersion && {
-        kind: old.kind, reply: old.reply, request: old.request ?? '', plan: old.plan, models: { plan: old.models.plan }, timings: { plan: old.timings.plan },
+        kind: old.kind, reply: old.reply, request: old.request ?? '', plan: old.plan, images: old.images, models: { plan: old.models.plan }, timings: { plan: old.timings.plan },
       }),
     });
     admit(who, { message: false, deepseek });
@@ -210,66 +221,6 @@ const openRun = (projectId: string, input: StartInput, who: Who): Run => store()
   return run;
 });
 
-// ---------- 调模型：失败换一次备用 ----------
-
-/** 备用模型今天不能再用。消息直接给用户看。 */
-class NoBackup extends Error {}
-
-function ensureAlive(runId: string, activeStage: Run['stage'], step: StepId, signal: AbortSignal): void {
-  if (signal.aborted) throw new Cancelled();
-  const latest = store().getRun(runId);
-  if (!latest || latest.stage !== activeStage) throw new Cancelled();
-  if (isStale(latest)) {
-    store().advance(runId, activeStage, { stage: 'interrupted', failedStep: step, error: INTERRUPTED, failure: '太久没有动静' });
-    throw new Cancelled();
-  }
-}
-
-async function callWithFallback<T>(
-  run: Run, who: Who, step: StepId, messages: Message[], emit: Emit, signal: AbortSignal,
-  accept: (result: ChatResult) => T,
-): Promise<T> {
-  const activeStage: Run['stage'] = step === 'plan' ? 'planning' : step === 'repair' ? 'repairing' : 'coding';
-  let usage: Usage[] = run.usage;
-  const attempt = async (use: ModelUse): Promise<T> => {
-    ensureAlive(run.id, activeStage, step, signal);
-    const currentModels = store().getRun(run.id)?.models ?? run.models;
-    store().updateRun(run.id, { models: { ...currentModels, [step]: use } });
-    emit({ t: 'model', step, use });
-    let touched = Date.now();
-    const keepAlive = () => {
-      if (Date.now() - touched > 1000) {
-        touched = Date.now();
-        store().touchRun(run.id);
-      }
-    };
-    const result = await streamChat(use.model, messages, {
-      delta: (text) => { keepAlive(); emit({ t: 'delta', text }); },
-      thinking: () => { keepAlive(); emit({ t: 'thinking' }); },
-    }, signal);
-    usage = [...usage, { model: use.model, step, ...result.usage }];
-    store().updateRun(run.id, { usage });
-    return accept(result);
-  };
-
-  const first: ModelId = modeOf(run.mode).model;
-  try {
-    return await attempt({ model: first, fallback: null });
-  } catch (error) {
-    if (!(error instanceof ModelError) && !(error instanceof PlanError) && !(error instanceof CodeError)) throw error;
-    ensureAlive(run.id, activeStage, step, signal);
-    const reason = error.message;
-    const backup = FALLBACK[first];
-    if (backup === 'deepseek-flash' && !store().getRun(run.id)?.usedDeepseek) {
-      if (quota().charge(who, { deepseek: true })) {
-        throw new NoBackup(`${MODEL_LABEL[first]} 没做成（${reason}），备用模型今天的次数也用完了。`);
-      }
-      store().updateRun(run.id, { usedDeepseek: true });
-    }
-    return await attempt({ model: backup, fallback: { from: first, reason } });
-  }
-}
-
 /** ModelError、PlanError 和 CodeError 的文字都是程序生成的，可以直接进日志。 */
 function failRun(run: Run, step: StepId, error: unknown): void {
   const from = step === 'plan' ? 'planning' : step === 'repair' ? 'repairing' : 'coding';
@@ -281,11 +232,13 @@ function failRun(run: Run, step: StepId, error: unknown): void {
     store().advance(run.id, from, { stage: 'failed', failedStep: step, error: error.message, failure: '备用模型次数用完' });
     return;
   }
-  const known = error instanceof ModelError || error instanceof PlanError || error instanceof CodeError;
+  const known = isKnown(error);
   if (!known) logError(`harness:${step}`, error);
   const reason = known ? error.message : '程序出错';
+  const swapped = !!store().getRun(run.id)?.models[step]?.fallback;
   store().advance(run.id, from, {
-    stage: 'failed', failedStep: step, error: `两个模型都没成功，最后一次的原因：${reason}。`, failure: reason,
+    stage: 'failed', failedStep: step === 'code' && run.kind === 'build' && error instanceof CodeError ? 'check' : step, failure: reason.slice(0, 200),
+    error: swapped ? `两个模型都没成功，最后一次的原因：${reason.replace(/。$/, '')}。` : `没有做成：${reason.replace(/。$/, '')}。`,
   });
 }
 
@@ -296,18 +249,50 @@ function askedBefore(run: Run): Asked | null {
   return asked && { prompt: asked.prompt, question: asked.reply, options: asked.suggestions };
 }
 
-/** 存下结论。回答和反问到这里就结束了，只有要做的才能往下走。 */
-function conclude(run: Run, verdict: Verdict): void {
+/** 存下结论。回答和反问到这里就结束了，要做的和要画的才往下走。 */
+function conclude(run: Run, verdict: Verdict, emit: Emit): void {
   const timings = { ...run.timings, plan: Date.now() - run.stageAt };
   store().tx(() => {
-    if (verdict.kind === 'build') {
-      store().advance(run.id, 'planning', { ...verdict, timings, stage: 'planned' });
+    if (verdict.kind === 'build' || verdict.kind === 'image') {
+      if (store().advance(run.id, 'planning', { ...verdict, timings, stage: 'planned' })) {
+        beginStep({ run, emit }, { kind: 'plan', state: 'done', target: verdict.plan.title, started: run.stageAt, ms: timings.plan });
+      }
       return;
     }
     if (!store().advance(run.id, 'planning', { ...verdict, timings, stage: 'replied' })) return;
     const options = verdict.suggestions.map((o, i) => `\n${i + 1}. ${o}`).join('');
-    store().addMessage(run.projectId, { role: 'assistant', content: verdict.reply + options });
+    store().addMessage(run.projectId, { role: 'assistant', content: verdict.reply + options + sourceNote(run.id) });
   });
+}
+
+/** 查过资料的回答，把来源和查询日期一起记进对话，以后接着聊还认得。 */
+function sourceNote(runId: string): string {
+  const found = store().stepsOf(runId).filter((s) => s.kind === 'search' && s.sources.length);
+  if (!found.length) return '';
+  const day = new Date(found[0].started).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  return `\n（${day}查，来源：${found.flatMap((s) => s.sources).slice(0, 6).map((s) => `${s.title} ${s.url}`).join('；')}）`;
+}
+
+/** 规划时只能用搜索。查够了或次数用完，就必须给出结论。 */
+async function decide(desk: Desk, current: Version | null): Promise<Verdict> {
+  const { run, who, emit, signal } = desk;
+  const talker = new Talker(run, who, 'plan', emit, signal);
+  const asked = askedBefore(run);
+  const messages = planMessages({ prompt: run.prompt, current, asked, talk: await conversation(desk, talker) });
+  const now = { isEdit: !!current && ENTRY in current.tree.text, justAsked: !!asked, taken: Object.keys(current?.tree.images ?? {}) };
+  for (let searches = 0; ;) {
+    const reply = await talker.ask(messages, searches < MAX_RUN_SEARCHES ? [SEARCH] : [], (r) =>
+      r.calls.length && searches < MAX_RUN_SEARCHES ? r : { verdict: parsePlan(r.text, now) });
+    if ('verdict' in reply) return reply.verdict;
+    messages.push({ role: 'assistant', content: reply.text, calls: reply.calls, native: reply.native });
+    for (const call of reply.calls) {
+      const done = call.name !== SEARCH.name ? { content: '现在只能用 web_search。', failed: true }
+        : searches >= MAX_RUN_SEARCHES ? { content: `一次任务最多搜索 ${MAX_RUN_SEARCHES} 次，已经用完，按查到的回答。`, failed: true }
+          : await useTool(desk, call);
+      searches++;
+      messages.push({ role: 'tool', id: call.id, content: done.content, failed: done.failed });
+    }
+  }
 }
 
 export async function runPlan(projectId: string, who: Who, input: StartInput, emit: Emit, signal: AbortSignal): Promise<void> {
@@ -326,10 +311,7 @@ export async function runPlan(projectId: string, who: Who, input: StartInput, em
 
   try {
     const current = store().getVersion(projectId, run.baseVersion);
-    const asked = askedBefore(run);
-    const messages = planMessages({ prompt: run.prompt, current, asked, history: store().history(projectId, run.messageId, HISTORY) });
-    conclude(run, await callWithFallback(run, who, 'plan', messages, emit, signal,
-      (r) => parsePlan(r.text, { isEdit: !!current, justAsked: !!asked })));
+    conclude(run, await decide({ run, who, emit, signal, tree: copyTree(current?.tree ?? emptyTree()) }, current), emit);
   } catch (error) {
     failRun(run, 'plan', error);
   }
@@ -341,7 +323,9 @@ export async function runPlan(projectId: string, who: Who, input: StartInput, em
 /** 进入写代码的唯一入口：只收判断为“要做”的任务，在这里扣制作次数。重复提交只会成功一次。 */
 const startCoding = (projectId: string, runId: string, who: Who): Run => store().tx(() => {
   const run = runOf(projectId, runId);
-  if (run.stage !== 'planned' || run.kind !== 'build' || !run.plan) throw new HttpError(409, '这次任务不能写代码。');
+  if (run.stage !== 'planned' || (run.kind !== 'build' && run.kind !== 'image') || !run.plan) throw new HttpError(409, '这次任务不能写代码。');
+  // 只要图片不算制作次数，画图另有自己的次数。
+  if (run.kind === 'image') return store().updateRun(runId, { stage: 'coding', stageAt: Date.now() });
   const base = store().getVersion(projectId, run.baseVersion);
   if (base && sourceSize(base.tree) > MAX_EDITABLE_HTML) {
     return store().updateRun(runId, {
@@ -359,23 +343,64 @@ const startCoding = (projectId: string, runId: string, who: Who): Run => store()
 });
 
 /** 检查成品，通过就交给页面试运行。每一份都有自己的编号、轮次和指纹。 */
-function offer(run: Run, step: 'code' | 'repair', tree: Tree, note: string, emit: Emit): void {
+function offer(run: Run, step: 'code' | 'repair', desk: Desk, note: string, emit: Emit): void {
   const from = step === 'code' ? 'coding' : 'repairing';
-  const timings = { ...run.timings, [step]: Date.now() - run.stageAt };
-  const base = store().getVersion(run.projectId, run.baseVersion);
-  const { html, problems: [problem] } = checkTree(tree, base?.html
-    ? { html: base.html, keepsFeatures: run.plan!.features.length >= base.plan.features.length }
-    : undefined);
-  if (problem) {
-    store().advance(run.id, from, {
-      timings, note, stage: 'failed', failedStep: step === 'code' ? 'check' : 'repair', error: problem, failure: problem,
-    });
-    return;
-  }
-  const candidate = newCandidate((run.candidate?.round ?? 0) + 1, html, tree);
-  if (store().advance(run.id, from, { timings, note, stage: 'trial', stageAt: Date.now(), candidate })) {
+  const timings = { ...run.timings, [step]: (run.timings[step] ?? 0) + Date.now() - run.stageAt };
+  const { html, problems: [problem] } = checkTree(desk.tree, desk.previous);
+  if (problem) throw new CodeError(problem);
+  const candidate = newCandidate((run.candidate?.round ?? 0) + 1, html, desk.tree);
+  // 修好以后，说明仍用第一次写的那句。
+  if (store().advance(run.id, from, { timings, note: (step === 'repair' && run.note) || note, stage: 'trial', stageAt: Date.now(), candidate })) {
     emit({ t: 'candidate', candidate: { id: candidate.id, round: candidate.round, fingerprint: candidate.fingerprint, html, files: candidate.tree } });
   }
+}
+
+/** 工具干活用的一份副本。重试时，之前已经画好、付过钱的图直接带上。 */
+function deskOf(run: Run, who: Who, tree: Tree, emit: Emit, signal: AbortSignal): Desk {
+  const base = store().getVersion(run.projectId, run.baseVersion);
+  const mine = copyTree(tree);
+  Object.assign(mine.images, painted(run));
+  return {
+    run, who, emit, signal, tree: mine,
+    previous: base?.html ? { html: base.html, keepsFeatures: run.plan!.features.length >= base.plan.features.length } : undefined,
+  };
+}
+
+/** 只要图片：画好直接存成新版本，不硬做成网页，也不用试运行。 */
+async function runPictures(run: Run, desk: Desk): Promise<void> {
+  const problems: string[] = [];
+  let made = 0;
+  for (const want of run.images) {
+    const done = Object.hasOwn(desk.tree.images, want.path) || !(await picture(desk, want)).failed;
+    if (done) made++;
+    else problems.push(store().stepsOf(run.id).findLast((s) => s.kind === 'image' && s.target === want.path)?.note ?? '没有画成。');
+  }
+  if (!made) throw new CodeError(problems[0] ?? '没有画成');
+  const timings = { ...run.timings, code: Date.now() - run.stageAt };
+  const base = store().getVersion(run.projectId, run.baseVersion);
+  const note = `画好了${made > 1 ? ` ${made} 张` : ''}。${run.reply}${problems.length ? `\n有 ${problems.length} 张没画成：${problems[0]}` : ''}`;
+  store().tx(() => {
+    if (store().getRun(run.id)?.stage !== 'coding') return;
+    const number = store().commitVersion({
+      projectId: run.projectId, html: base?.html ?? '', tree: desk.tree, source: 'image', at: Date.now(),
+      // 已有的小工具名字和功能清单不变。
+      plan: base && ENTRY in base.tree.text ? base.plan : run.plan!,
+    }, run.baseVersion);
+    if (number === null) {
+      store().updateRun(run.id, { timings, stage: 'failed', failedStep: 'code', failure: '版本已经变了', error: '画图期间项目已经更新到别的版本，请重新提一次。' });
+      return;
+    }
+    store().updateRun(run.id, { timings, note, stage: 'done', resultVersion: number });
+    store().addMessage(run.projectId, { role: 'assistant', content: `（画好了图片 ${run.images.filter((i) => Object.hasOwn(desk.tree.images, i.path)).map((i) => `${i.path}：${i.prompt}`).join('；')}）\n${note}` });
+  });
+}
+
+async function jobOf(desk: Desk, talker: Talker) {
+  const { run } = desk;
+  return {
+    prompt: run.prompt, request: run.request, plan: run.plan!, asked: askedBefore(run),
+    talk: await conversation(desk, talker), files: listing(desk.tree, run.projectId),
+  };
 }
 
 export async function runCode(projectId: string, who: Who, runId: string, emit: Emit, signal: AbortSignal): Promise<void> {
@@ -393,25 +418,21 @@ export async function runCode(projectId: string, who: Who, runId: string, emit: 
   emit({ t: 'run', run: view(run) });
 
   try {
-    const plan = run.plan!;
     const base = store().getVersion(projectId, run.baseVersion);
-    const messages = codeMessages({ prompt: run.prompt, request: run.request, plan, asked: askedBefore(run), currentHtml: base?.html });
-    const reply = await callWithFallback(run, who, 'code', messages, emit, signal, (r) => {
-      const parsed = splitReply(r.text);
-      if (/<\/html>\s*$/i.test(parsed.html)) {
-        const syntax = checkScriptSyntax(parsed.html);
-        if (syntax) throw new CodeError(syntax);
-      }
-      return parsed;
-    });
-    offer(run, 'code', singlePage(reply.html), reply.note, emit);
+    const desk = deskOf(run, who, base?.tree ?? emptyTree(), emit, signal);
+    if (run.kind === 'image') await runPictures(run, desk);
+    else {
+      const talker = new Talker(run, who, 'code', emit, signal);
+      const messages = codeMessages({ ...await jobOf(desk, talker), isEdit: !!base && ENTRY in base.tree.text });
+      offer(run, 'code', desk, await work(desk, talker, messages, MAX_ROUNDS), emit);
+    }
   } catch (error) {
     failRun(run, 'code', error);
   }
   emit({ t: 'run', run: settled(run.id) });
 }
 
-// ---------- 报错自动修一次 ----------
+// ---------- 报错自动修：保底一次，时间够再修一次 ----------
 
 const startRepair = (projectId: string, runId: string): Run => store().tx(() => {
   const run = runOf(projectId, runId);
@@ -432,24 +453,13 @@ export async function runRepair(projectId: string, who: Who, runId: string, emit
   emit({ t: 'run', run: view(run) });
 
   try {
-    const plan = run.plan!;
+    const desk = deskOf(run, who, run.candidate!.tree, emit, signal);
+    const talker = new Talker(run, who, 'repair', emit, signal);
     const messages = repairMessages({
-      prompt: run.prompt,
-      request: run.request,
-      plan,
-      currentHtml: run.candidate!.html,
-      kind: run.repairKind as Exclude<TrialFailure, 'stuck'>,
-      error: run.repairError ?? '',
+      ...await jobOf(desk, talker), isEdit: true, kind: run.repairKind as Exclude<TrialFailure, 'stuck'>, error: run.repairError ?? '',
     });
-    const reply = await callWithFallback(run, who, 'repair', messages, emit, signal, (r) => {
-      const parsed = splitReply(r.text);
-      if (/<\/html>\s*$/i.test(parsed.html)) {
-        const syntax = checkScriptSyntax(parsed.html);
-        if (syntax) throw new CodeError(syntax);
-      }
-      return parsed;
-    });
-    offer(run, 'repair', singlePage(reply.html), reply.note, emit);
+    // 整个任务共用步数，修复至少留 5 轮。
+    offer(run, 'repair', desk, await work(desk, talker, messages, Math.max(5, MAX_ROUNDS - run.rounds)), emit);
   } catch (error) {
     failRun(run, 'repair', error);
   }
@@ -469,12 +479,17 @@ export function finishTrial(projectId: string, who: Who, runId: string, mark: Ca
     if (mark.id !== id || mark.round !== round || mark.fingerprint !== fingerprint) return false;
 
     const timings = { ...run.timings, trial: (run.timings.trial ?? 0) + (Date.now() - run.stageAt) };
+    beginStep({ run, emit: () => {} }, {
+      kind: 'trial', state: result.ok ? 'done' : 'failed', note: result.ok ? '' : result.error.replace(/\s+/g, ' ').trim().slice(0, 300),
+      started: run.stageAt, ms: Date.now() - run.stageAt,
+    });
     if (!result.ok) {
-      if (result.kind !== 'stuck' && !run.repaired) {
+      const again = run.repairs === 0 || (run.repairs < MAX_REPAIRS && Date.now() - run.startedAt < REPAIR_AGAIN_MS);
+      if (result.kind !== 'stuck' && again) {
         const safeError = result.error.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 300);
         store().updateRun(run.id, {
           timings, stage: 'repairing', stageAt: Date.now(),
-          repaired: true, repairStarted: false, repairKind: result.kind, repairError: safeError,
+          repaired: true, repairs: run.repairs + 1, repairStarted: false, repairKind: result.kind, repairError: safeError,
         });
         return false;
       }

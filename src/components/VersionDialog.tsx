@@ -5,6 +5,7 @@ import { get, post } from '@/lib/client';
 import { MAX_HTML } from '@/lib/limits';
 import type { AppData, TrialResult } from '@/lib/types';
 import { isCatalog, isShare, isSnapshot, isTicket, sources, type Catalog, type Change, type Snapshot } from '@/lib/versions';
+import type { Shelf } from '@/lib/pictures';
 import { Sample } from './Sample';
 
 const headings = { history: '版本历史', editor: '编辑代码', share: '只读分享' };
@@ -14,6 +15,7 @@ type Props = {
   url: string;
   base: number;
   html: string;
+  shelf: Shelf;
   readData: () => AppData;
   test: (html: string) => Promise<TrialResult>;
   settle: (html: string | null) => void;
@@ -27,7 +29,7 @@ function invalid(): never {
 const reason = (e: unknown) => e instanceof Error ? e.message : '操作未完成。';
 const date = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-export function VersionDialog({ panel, url, base, html, readData, test, settle, onSaved, onClose }: Props) {
+export function VersionDialog({ panel, url, base, html, shelf, readData, test, settle, onSaved, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [selected, select] = useState<Omit<Snapshot, 'files'>>({ number: base, html });
@@ -121,7 +123,7 @@ export function VersionDialog({ panel, url, base, html, readData, test, settle, 
   const run = async (change: Change, code: string) => {
     const ready = await post<unknown>(url, { action: 'prepare', base, change });
     if (!isTicket(ready)) invalid();
-    const result = await test(code);
+    const result = await test(await shelf.fill(code));
     settle(null);
     if (!result.ok) throw new Error(result.error);
     return ready.ticket;
@@ -185,11 +187,11 @@ export function VersionDialog({ panel, url, base, html, readData, test, settle, 
           <div className="snapshots" data-split={compare}>
             <section>
               {compare && <b>版本 {chosen}</b>}
-              <Sample key={chosen} html={selected.html} data={data} title={'预览版本 ' + chosen} />
+              <Sample shelf={shelf} key={chosen} html={selected.html} data={data} title={'预览版本 ' + chosen} />
             </section>
             {compare && <section>
               <b>当前版本 {base}</b>
-              <Sample html={html} data={data} title="当前版本对照" />
+              <Sample shelf={shelf} html={html} data={data} title="当前版本对照" />
             </section>}
           </div>
         </div>
@@ -222,7 +224,7 @@ export function VersionDialog({ panel, url, base, html, readData, test, settle, 
             readOnly={busy} value={draft} hidden={viewing} onChange={(e) => {
               setDraft(e.target.value); setMissed(false); setPassed(''); setError(''); setConfirmClose(false);
             }} />
-          {viewing && <Sample html={draft} title="草稿预览" data={data} />}
+          {viewing && <Sample shelf={shelf} html={draft} title="草稿预览" data={data} />}
         </div>
         <footer>
           <p>{viewing ? '试运行通过。这里的操作不会保存。' : '改完先试运行，通过后可保存新版本。'}

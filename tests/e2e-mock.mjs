@@ -310,7 +310,7 @@ await Promise.all([
     await edit(page, '再讲一个 场景:闲聊');
     await settle(page, 2);
     const again = calls.find((c) => c.user.endsWith('再讲一个 场景:闲聊'));
-    assert.match(again.user, /【最近的对话】\n用户：讲个笑话 场景:闲聊\n你：小明问/, '带上了上一条的回答');
+    assert.match(again.user, /【之前的对话】\n用户：讲个笑话 场景:闲聊\n你：小明问/, '带上了上一条的回答');
     await page.reload({ waitUntil: 'networkidle0' });
     assert.equal((await page.$$('.reply')).length, 2);
     await edit(page, '做一个计数器 场景:正常');
@@ -360,6 +360,44 @@ await Promise.all([
     await alone.reload();
     assert.equal(await alone.$eval('#n', (e) => e.textContent), '2');
     assert.ok((await text(page, '.tools button')).includes('下载'));
+  }),
+  scene('多文件带图片：试运行、预览、修改、刷新都有图；下载成一个文件，断网也能看', async (page) => {
+    await startFromHome(page, base, make('图文'));
+    assert.match(await settle(page, 1), /做好了，背景是刚画的日出。/);
+    const check = async (frame) => {
+      await frame.waitForFunction(() => document.querySelector('#pic')?.naturalWidth > 0, { timeout: 5000 });
+      assert.match(await frame.$eval('body', (b) => getComputedStyle(b).backgroundImage), /^url\("data:image\/jpeg;base64,/);
+    };
+    let frame = await liveFrame(page);
+    await check(frame);
+    await frame.click('#add');
+    await edit(page, '按钮大一点 场景:图文');
+    assert.match(await settle(page, 2), /按钮放大了。/);
+    await page.reload({ waitUntil: 'networkidle0' });
+    frame = await liveFrame(page);
+    await check(frame);
+    assert.deepEqual(await frame.$eval('#add', (b) => getComputedStyle(b).fontSize), '20px');
+    assert.equal(await frame.$eval('#n', (e) => e.textContent), '1');
+    const dir = mkdtempSync(join(process.env.PROFILE_ROOT || tmpdir(), 'shunshou-download-'));
+    const session = await page.createCDPSession();
+    await session.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir, browserContextId: page.browserContext().id });
+    await page.evaluate(() => [...document.querySelectorAll('.tools button')].find((b) => b.innerText === '下载').click());
+    for (let i = 0; i < 50 && !readdirSync(dir).includes('计数器.html'); i++) await new Promise((r) => setTimeout(r, 100));
+    const alone = await page.browserContext().newPage();
+    await alone.setOfflineMode(true);
+    await alone.goto(`file://${join(dir, '计数器.html')}`);
+    await check(alone);
+    await alone.click('#add');
+    assert.equal(await alone.$eval('#n', (e) => e.textContent), '1');
+  }),
+  scene('工具循环：检查没过会自己改好；试运行报错只改坏的那个文件', async (page) => {
+    await startFromHome(page, base, make('先错后对'));
+    assert.match(await settle(page, 1), /做好了一个计数器。/);
+    await edit(page, '再做一次 场景:修文件');
+    assert.match(await settle(page, 2), /版本 2/);
+    const frame = await liveFrame(page);
+    await frame.click('#add');
+    assert.equal(await frame.$eval('#n', (e) => e.textContent), '1');
   }),
   scene('两个标签页：旧的盖不掉新的，切回来自动换成最新的', async (page, context) => {
     // 真实的切换由下面自己发，免得无头浏览器自己切来切去。

@@ -3,7 +3,8 @@ import { copyTree, readTree, sameTree, singlePage, type Tree } from '../lib/file
 import { isEntry, isShare, type Snapshot, type Source } from '../lib/versions.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { AppData, Plan, ProjectSummary, RunView, SavedData, TrialFailure } from '../lib/types.ts';
+import { isStep } from '../lib/steps.ts';
+import type { AppData, Picture, Plan, ProjectSummary, RunView, SavedData, Step, TrialFailure } from '../lib/types.ts';
 import { dataFile, openDatabase, transaction, type Migration } from './database.ts';
 import { BUSY, INTERRUPTED, isActive, isStale } from './runs.ts';
 
@@ -32,7 +33,7 @@ export type Candidate = { id: string; round: number; fingerprint: string; html: 
 export const newCandidate = (round: number, html: string, tree: Tree): Candidate =>
   ({ id: randomUUID(), round, fingerprint: createHash('sha256').update(html).digest('hex').slice(0, 24), html, tree: copyTree(tree) });
 
-export type Run = RunView & {
+export type Run = Omit<RunView, 'steps'> & {
   projectId: string;
   owner: string;
   /** 用户这句话在对话里的编号，规划时只看它之前的几条。 */
@@ -47,7 +48,15 @@ export type Run = RunView & {
   failure: string | null;
   /** 通过格式检查、等试运行或自动修复时的成品。任务一结束就清掉。 */
   candidate: Candidate | null;
-  /** 本次任务是否已经进入过自动修复。一次任务最多自动修一次。 */
+  /** 最初的那次任务。重试时不变，生图和搜索的账都记在它名下。 */
+  root: string;
+  startedAt: number;
+  /** 只要图片时，要画哪几张。 */
+  images: Picture[];
+  /** 已经用掉几轮工具调用。 */
+  rounds: number;
+  /** 本次任务自动修过几次。 */
+  repairs: number;
   repaired: boolean;
   /** 自动修复接口是否已经启动，防止重复并发调用。 */
   repairStarted: boolean;
@@ -57,6 +66,14 @@ export type Run = RunView & {
   stageAt: number;
   touchedAt: number;
 };
+export type ChargeState = 'pending' | 'submitted' | 'ok' | 'failed' | 'unknown';
+/** 一笔会花钱的操作。先记下再提交，结果不明的不重发。 */
+export type Charge = {
+  id: string; root: string; projectId: string; kind: 'image' | 'search'; request: string;
+  state: ChargeState; units: number; /** 成功时的结果，JSON 文字。 */ result: string | null; at: number;
+};
+export type ImageRow = { id: string; projectId: string; path: string; prompt: string; mime: string; width: number; height: number; bytes: number; at: number };
+
 /** 是谁存的、第几次存。同一个页面后发的可以盖先发的，不算冲突。 */
 export type Write = { data: AppData; revision: number; writer: string; seq: number };
 
@@ -152,7 +169,13 @@ const inBusy = `stage IN (${BUSY.map((s) => `'${s}'`).join(', ')})`;
 const toProject = (r: Row) => ({
   id: r.id, owner: r.owner, title: r.title, currentVersion: r.current_version, createdAt: r.created_at, openedAt: r.opened_at,
 }) as Project;
+function toStep(r: Row): Step | null {
+  const step: unknown = { ...JSON.parse(r.detail as string), id: Number(r.id), state: r.state, started: Number(r.started) };
+  return isStep(step) ? step : null;
+}
+/** 第三版留下的任务没有后来加的几项，补上默认值。 */
 const toRun = (r: Row) => ({
+  root: r.id, startedAt: 0, images: [], rounds: 0, repairs: 0,
   ...JSON.parse(r.detail as string),
   id: r.id, projectId: r.project_id, owner: r.owner, stage: r.stage, touchedAt: r.touched_at, candidate: toCandidate(r.candidate),
 }) as Run;
@@ -227,10 +250,10 @@ export class Store {
     return Number(this.run('INSERT INTO messages (project_id, role, content, at) VALUES (?, ?, ?, ?)',
       projectId, m.role, m.content, Date.now()).lastInsertRowid);
   }
-  /** 某一句之前最近的几条，按先后顺序。 */
-  history(projectId: string, before: number, limit: number): Message[] {
-    return this.all('SELECT role, content FROM messages WHERE project_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
-      projectId, before, limit).reverse() as unknown as Message[];
+  /** 某一句之前的全部对话，按先后顺序。after 之前的已经整理成摘要。 */
+  history(projectId: string, before: number, after = 0): (Message & { id: number })[] {
+    return this.all('SELECT id, role, content FROM messages WHERE project_id = ? AND id < ? AND id > ? ORDER BY id',
+      projectId, before, after) as unknown as (Message & { id: number })[];
   }
   getVersion(projectId: string, number: number): Version | null {
     const r = this.one('SELECT * FROM versions WHERE project_id = ? AND number = ?', projectId, number);
@@ -294,6 +317,70 @@ export class Store {
       AND fingerprint = ? AND started BETWEEN ? AND ?`, id, ticket, fingerprint, earliest, latest).changes;
   }
 
+  // ---------- 图片 ----------
+
+  addImage(i: ImageRow): void {
+    this.run('INSERT INTO images VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', i.id, i.projectId, i.path, i.prompt, i.mime, i.width, i.height, i.bytes, i.at);
+  }
+  getImage(id: string): ImageRow | null {
+    const r = this.one('SELECT * FROM images WHERE id = ?', id);
+    return r ? { ...r, projectId: r.project_id } as unknown as ImageRow : null;
+  }
+  imagesOf(projectId: string): ImageRow[] {
+    return this.all('SELECT * FROM images WHERE project_id = ? ORDER BY at', projectId).map((r) => ({ ...r, projectId: r.project_id }) as unknown as ImageRow);
+  }
+
+  // ---------- 会花钱的操作 ----------
+
+  addCharge(c: Charge): void {
+    this.run('INSERT INTO charges (id, root, project_id, kind, request, state, units, result, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      c.id, c.root, c.projectId, c.kind, c.request, c.state, c.units, c.result, c.at);
+  }
+  /** 已经有结果的不再改。 */
+  settleCharge(id: string, state: ChargeState, patch: { units?: number; result?: string } = {}): void {
+    this.run(`UPDATE charges SET state = ?, units = coalesce(?, units), result = coalesce(?, result), settled_at = ? WHERE id = ? AND state IN ('pending', 'submitted')`,
+      state, patch.units ?? null, patch.result ?? null, state === 'submitted' ? null : Date.now(), id);
+  }
+  chargesOf(root: string, kind: Charge['kind']): Charge[] {
+    return this.all('SELECT * FROM charges WHERE root = ? AND kind = ? ORDER BY at, rowid', root, kind)
+      .map((r) => ({ ...r, projectId: r.project_id }) as unknown as Charge);
+  }
+  /** 服务刚启动：没发出去的作废；发出去还没回音的，结果不明，不会再发。 */
+  settleLostCharges(): void {
+    this.run("UPDATE charges SET state = 'failed', settled_at = ? WHERE state = 'pending'", Date.now());
+    this.run("UPDATE charges SET state = 'unknown', settled_at = ? WHERE state = 'submitted'", Date.now());
+  }
+
+  // ---------- 步骤 ----------
+
+  addStep(runId: string, step: Omit<Step, 'id'>): Step {
+    const { state, started, ...detail } = step;
+    const id = Number(this.run('INSERT INTO steps (run_id, state, started, detail) VALUES (?, ?, ?, ?)', runId, state, started, JSON.stringify(detail)).lastInsertRowid);
+    return { id, ...step };
+  }
+  updateStep(id: number, patch: Partial<Omit<Step, 'id'>>): Step | null {
+    const row = this.one('SELECT * FROM steps WHERE id = ?', id);
+    const now = row && toStep(row);
+    if (!now) return null;
+    const next = { ...now, ...patch };
+    const { id: _i, state, started, ...detail } = next;
+    this.run('UPDATE steps SET state = ?, started = ?, detail = ? WHERE id = ?', state, started, JSON.stringify(detail), id);
+    return next;
+  }
+  stepsOf(runId: string): Step[] {
+    return this.all('SELECT * FROM steps WHERE run_id = ? ORDER BY id', runId).map(toStep).filter((s) => s !== null);
+  }
+
+  // ---------- 对话摘要 ----------
+
+  getSummary(projectId: string): { upto: number; content: string } | null {
+    const r = this.one('SELECT upto, content FROM summaries WHERE project_id = ?', projectId);
+    return r ? { upto: Number(r.upto), content: String(r.content) } : null;
+  }
+  saveSummary(projectId: string, upto: number, content: string): void {
+    this.run('INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)', projectId, upto, content, Date.now());
+  }
+
   // ---------- 任务 ----------
 
   addRun(run: Run): void {
@@ -322,6 +409,11 @@ export class Store {
     }
     this.run('UPDATE runs SET stage = ?, touched_at = ?, candidate = ?, detail = ? WHERE id = ?',
       next.stage, next.touchedAt, next.candidate && JSON.stringify(next.candidate), detailOf(next), id);
+    // 任务停下了，没做完的动作不能还显示“正在做”。
+    if (next.stage === 'failed' || next.stage === 'interrupted') {
+      this.stepsOf(id).filter((s) => s.state === 'active')
+        .forEach((s) => this.updateStep(s.id, { state: 'failed', note: s.note || '没有做完', ms: Date.now() - s.started }));
+    }
     return next;
   }
   /** 只报告“还在做”。写代码时一秒一次，不重写整条记录。 */
@@ -383,7 +475,7 @@ const holder = globalThis as unknown as { __store?: Store };
 export function store(): Store {
   if (!holder.__store) {
     const opened = new Store(dataFile('app.db'));
-    opened.tx(() => opened.interruptAll(RESTARTED));
+    opened.tx(() => { opened.interruptAll(RESTARTED); opened.settleLostCharges(); });
     holder.__store = opened;
   }
   return holder.__store;

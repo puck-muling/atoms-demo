@@ -1,5 +1,6 @@
-import { MAX_REPLY } from '../lib/limits.ts';
-import type { Verdict } from '../lib/types.ts';
+import { MAX_REPLY, MAX_RUN_IMAGES } from '../lib/limits.ts';
+import { isImagePath } from '../lib/files.ts';
+import { RATIOS, type Picture, type Verdict } from '../lib/types.ts';
 
 export class PlanError extends Error {}
 
@@ -32,8 +33,25 @@ function parseObject(raw: string): Record<string, unknown> {
   throw new PlanError('规划结果的格式不对');
 }
 
+/** 文件名由程序定：只留能用的字符，和已有的重名就加编号，不会盖掉旧图。 */
+function readPictures(raw: unknown, taken: string[]): Picture[] {
+  if (!Array.isArray(raw)) return [];
+  const used = new Set(taken);
+  return raw.slice(0, MAX_RUN_IMAGES).flatMap((item: unknown): Picture[] => {
+    if (!item || typeof item !== 'object') return [];
+    const { prompt: want, name, ratio } = Object.fromEntries(Object.entries(item));
+    const prompt = text(want, 2000);
+    if (!prompt) return [];
+    const base = text(name, 40).replace(/\.\w+$/, '').replace(/[^\w\u4e00-\u9fff-]+/g, '-').replace(/^-+|-+$/g, '') || 'image';
+    let path = `assets/${base}.jpg`;
+    for (let n = 2; used.has(path); n++) path = `assets/${base}-${n}.jpg`;
+    used.add(path);
+    return isImagePath(path) ? [{ prompt, path, ratio: RATIOS.find((x) => x === ratio) ?? '16:9' }] : [];
+  });
+}
+
 /** 模型的结论由这里把关：种类、字段、条数、长度都要合格，不合格就算这一步失败。 */
-export function parsePlan(raw: string, now: { isEdit: boolean; justAsked: boolean }): Verdict {
+export function parsePlan(raw: string, now: { isEdit: boolean; justAsked: boolean; taken?: string[] }): Verdict {
   const data = parseObject(raw);
   const reply = within(data.reply, MAX_REPLY);
 
@@ -51,8 +69,17 @@ export function parsePlan(raw: string, now: { isEdit: boolean; justAsked: boolea
     return { kind: 'ask', reply: question, suggestions: options };
   }
 
-  if (data.kind !== 'build') throw new PlanError('没有说明要回答还是要做');
   const title = text(data.title, 30);
+  if (data.kind === 'image') {
+    const images = readPictures(data.images, now.taken ?? []);
+    if (!images.length) throw new PlanError('没有说明要画什么');
+    return {
+      kind: 'image', reply, request: images.map((i) => i.prompt).join('\n'), images,
+      plan: { title: title || '一张图片', features: [], dropped: [], voice: { needed: false, lines: [] } },
+    };
+  }
+
+  if (data.kind !== 'build') throw new PlanError('没有说明要回答还是要做');
   const request = text(data.request, 300);
   const features = list(data.features, 80);
   if (!title) throw new PlanError('规划结果缺少标题');

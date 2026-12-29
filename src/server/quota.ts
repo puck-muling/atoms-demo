@@ -6,9 +6,10 @@ import { dataFile, openDatabase, transaction, type Migration } from './database.
 
 export type Who = { visitor: string; ip: string };
 /** visitor、ip、site 是制作次数，名字和第一版一致，旧记录可以接着用。msg_ 开头的是消息次数。 */
-export type Scope = 'visitor' | 'ip' | 'site' | 'deepseek' | 'msg_visitor' | 'msg_ip' | 'msg_site';
+export type Scope = 'visitor' | 'ip' | 'site' | 'deepseek' | 'msg_visitor' | 'msg_ip' | 'msg_site'
+  | 'image_visitor' | 'image_ip' | 'image_site' | 'search_visitor' | 'search_ip' | 'search_site';
 export type Caps = Record<Scope, number>;
-export type Cost = { message?: boolean; build?: boolean; deepseek?: boolean };
+export type Cost = { message?: boolean; build?: boolean; deepseek?: boolean; image?: boolean; search?: boolean };
 
 const fromEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);
@@ -23,12 +24,21 @@ export const dailyCaps = (): Caps => ({
   msg_visitor: fromEnv('LIMIT_MSG_PER_VISITOR', 60),
   msg_ip: fromEnv('LIMIT_MSG_PER_IP', 120),
   msg_site: fromEnv('LIMIT_MSG_SITE', 500),
+  image_visitor: fromEnv('LIMIT_IMAGE_PER_VISITOR', 10),
+  image_ip: fromEnv('LIMIT_IMAGE_PER_IP', 20),
+  image_site: fromEnv('LIMIT_IMAGE_SITE', 50),
+  search_visitor: fromEnv('LIMIT_SEARCH_PER_VISITOR', 20),
+  search_ip: fromEnv('LIMIT_SEARCH_PER_IP', 40),
+  search_site: fromEnv('LIMIT_SEARCH_SITE', 100),
 });
 /** 同时在做的任务数上限。 */
 export const parallelCaps = () => ({
   visitor: fromEnv('PARALLEL_PER_VISITOR', 1),
   site: fromEnv('PARALLEL_SITE', 5),
 });
+
+const IMAGE = ['image_visitor', 'image_ip', 'image_site'] as const;
+const SEARCH = ['search_visitor', 'search_ip', 'search_site'] as const;
 
 /** 按北京时间算一天。 */
 const today = (now: number) => new Date(now).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
@@ -64,7 +74,10 @@ export class Quota {
     const digest = (value: string) => createHmac('sha256', this.salt).update(`${day}|${value}`).digest('hex').slice(0, 32);
     const visitor = digest(`v:${who.visitor}`);
     const ip = digest(`i:${who.ip}`);
-    return { visitor, ip, site: 'all', deepseek: 'all', msg_visitor: visitor, msg_ip: ip, msg_site: 'all' };
+    return {
+      visitor, ip, site: 'all', deepseek: 'all', msg_visitor: visitor, msg_ip: ip, msg_site: 'all',
+      image_visitor: visitor, image_ip: ip, image_site: 'all', search_visitor: visitor, search_ip: ip, search_site: 'all',
+    };
   }
 
   private count(day: string, scope: Scope, key: string): number {
@@ -80,6 +93,8 @@ export class Quota {
       ...(cost.message ? (['msg_visitor', 'msg_ip', 'msg_site'] as const) : []),
       ...(cost.build ? (['visitor', 'ip', 'site'] as const) : []),
       ...(cost.deepseek ? (['deepseek'] as const) : []),
+      ...(cost.image ? IMAGE : []),
+      ...(cost.search ? SEARCH : []),
     ];
     return transaction(this.db, () => {
       const full = scopes.find((s) => this.count(day, s, keys[s]) >= this.caps[s]);
@@ -90,6 +105,16 @@ export class Quota {
       this.db.prepare('DELETE FROM usage_daily WHERE day < ?').run(today(this.clock() - 30 * 86_400_000));
       return null;
     });
+  }
+
+  /** 搜索一次请求里可能实际搜了好几次，做完后把多出来的补记上。可能略微超出上限。 */
+  addSearches(who: Who, extra: number): void {
+    if (extra <= 0) return;
+    const day = today(this.clock());
+    const keys = this.keys(who, day);
+    const add = this.db.prepare(
+      'INSERT INTO usage_daily VALUES (?, ?, ?, ?) ON CONFLICT (day, scope, key) DO UPDATE SET count = count + excluded.count');
+    transaction(this.db, () => SEARCH.forEach((s) => add.run(day, s, keys[s], extra)));
   }
 
   status(who: Who): Allowance {
